@@ -2,6 +2,7 @@
 import streamlit as st
 import pandas as pd
 import requests
+import re
 import plotly.express as px
 from datetime import date
 
@@ -391,6 +392,197 @@ def get_player_gamelog(player_id):
 
 
 
+
+# --------------------------------------------------
+# ADVERSAIRE AUTOMATIQUE ET PROFIL DEFENSIF
+# --------------------------------------------------
+
+@st.cache_data(ttl=1800)
+def get_team_next_game(team_id):
+    """Cherche le prochain match non terminé dans le calendrier ESPN de l'équipe."""
+    data = get_json(f"{BASE_URL}/teams/{team_id}/schedule")
+    events = data.get("events", []) if isinstance(data, dict) else []
+
+    now = pd.Timestamp.now(tz="UTC")
+    upcoming = []
+
+    for event in events:
+        event_date = pd.to_datetime(event.get("date"), utc=True, errors="coerce")
+        if pd.isna(event_date) or event_date < now:
+            continue
+
+        competitions = event.get("competitions", [])
+        if not competitions:
+            continue
+
+        competition = competitions[0]
+        status_type = competition.get("status", {}).get("type", {})
+        if status_type.get("completed") is True:
+            continue
+
+        competitors = competition.get("competitors", [])
+        opponent = None
+        selected_id = str(team_id)
+
+        for competitor in competitors:
+            team_info = competitor.get("team", {})
+            competitor_id = str(team_info.get("id", ""))
+            if competitor_id != selected_id:
+                opponent = team_info
+                break
+
+        if opponent:
+            upcoming.append({
+                "date": event_date,
+                "opponent": opponent.get("displayName") or opponent.get("name") or "Adversaire inconnu",
+                "opponent_abbreviation": opponent.get("abbreviation", ""),
+                "home_away": next(
+                    (c.get("homeAway", "") for c in competitors
+                     if str(c.get("team", {}).get("id", "")) == selected_id),
+                    ""
+                ),
+                "event_name": event.get("name", "")
+            })
+
+    if not upcoming:
+        return None
+
+    upcoming.sort(key=lambda item: item["date"])
+    return upcoming[0]
+
+
+@st.cache_data(ttl=21600)
+def get_nba_defensive_team_stats():
+    """Récupère les statistiques adverses par équipe depuis NBA Stats."""
+    current_year = date.today().year
+    season_start = current_year if date.today().month >= 10 else current_year - 1
+    season = f"{season_start}-{str(season_start + 1)[-2:]}"
+
+    url = "https://stats.nba.com/stats/leaguedashteamstats"
+    params = {
+        "Conference": "",
+        "DateFrom": "",
+        "DateTo": "",
+        "Division": "",
+        "GameScope": "",
+        "GameSegment": "",
+        "LastNGames": "0",
+        "LeagueID": "00",
+        "Location": "",
+        "MeasureType": "Opponent",
+        "Month": "0",
+        "OpponentTeamID": "0",
+        "Outcome": "",
+        "PORound": "0",
+        "PaceAdjust": "N",
+        "PerMode": "PerGame",
+        "Period": "0",
+        "PlusMinus": "N",
+        "Rank": "N",
+        "Season": season,
+        "SeasonSegment": "",
+        "SeasonType": "Regular Season",
+        "ShotClockRange": "",
+        "VsConference": "",
+        "VsDivision": ""
+    }
+    headers = {
+        "Host": "stats.nba.com",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://www.nba.com/",
+        "Origin": "https://www.nba.com"
+    }
+
+    try:
+        response = requests.get(url, params=params, headers=headers, timeout=20)
+        response.raise_for_status()
+        payload = response.json()
+        result_sets = payload.get("resultSets", [])
+        if not result_sets:
+            return pd.DataFrame()
+        result = result_sets[0]
+        frame = pd.DataFrame(result.get("rowSet", []), columns=result.get("headers", []))
+        return frame
+    except Exception:
+        return pd.DataFrame()
+
+
+def get_team_defensive_profile(team_name):
+    """Retourne les valeurs défensives de l'adversaire et les moyennes NBA."""
+    frame = get_nba_defensive_team_stats()
+    if frame.empty or "TEAM_NAME" not in frame.columns:
+        return None, None
+
+    matched = frame[
+        frame["TEAM_NAME"].astype(str).str.casefold() == str(team_name).casefold()
+    ]
+    if matched.empty:
+        # Correspondance souple pour les différences mineures de nom.
+        matched = frame[
+            frame["TEAM_NAME"].astype(str).str.contains(
+                re.escape(str(team_name)), case=False, na=False
+            )
+        ]
+    if matched.empty:
+        return None, None
+
+    row = matched.iloc[0]
+    metrics = {
+        "Points encaissés": "OPP_PTS",
+        "Rebonds concédés": "OPP_REB",
+        "Passes concédées": "OPP_AST",
+        "3 points encaissés": "OPP_FG3M",
+        "Réussite adverse à 3 points": "OPP_FG3_PCT",
+        "Points dans la raquette encaissés": "OPP_PTS_PAINT"
+    }
+
+    profile = {}
+    league_averages = {}
+    for label, column in metrics.items():
+        if column in frame.columns:
+            value = pd.to_numeric(pd.Series([row.get(column)]), errors="coerce").iloc[0]
+            average = pd.to_numeric(frame[column], errors="coerce").mean()
+            if pd.notna(value) and pd.notna(average) and average > 0:
+                profile[label] = float(value)
+                league_averages[label] = float(average)
+
+    if not profile:
+        return None, None
+    return profile, league_averages
+
+
+def adjust_projection_for_defense(base_estimate, stat, profile, league_averages):
+    """Ajustement modéré selon les statistiques adverses disponibles."""
+    if base_estimate is None or not profile or not league_averages:
+        return base_estimate, "Aucun ajustement défensif disponible"
+
+    metric_map = {
+        "PTS": ["Points dans la raquette encaissés", "Points encaissés"],
+        "REB": ["Rebonds concédés"],
+        "AST": ["Passes concédées"],
+        "3PM": ["3 points encaissés", "Réussite adverse à 3 points"]
+    }
+    available = [
+        key for key in metric_map.get(stat, [])
+        if key in profile and key in league_averages and league_averages[key] > 0
+    ]
+    if not available:
+        return base_estimate, "Données défensives indisponibles pour cette statistique"
+
+    ratios = [profile[key] / league_averages[key] for key in available]
+    ratio = sum(ratios) / len(ratios)
+    factor = max(0.90, min(1.10, 1 + (ratio - 1) * 0.35))
+    adjusted = base_estimate * factor
+
+    if factor > 1.005:
+        note = "Adversaire plus permissif que la moyenne NBA"
+    elif factor < 0.995:
+        note = "Adversaire plus solide que la moyenne NBA"
+    else:
+        note = "Défense proche de la moyenne NBA"
+    return adjusted, note
+
 # --------------------------------------------------
 # INTERFACE
 # --------------------------------------------------
@@ -406,7 +598,8 @@ page = st.sidebar.radio(
         "Accueil",
         "Matchs NBA",
         "Équipes NBA",
-        "Analyse des joueurs"
+        "Analyse des joueurs",
+        "Prédictions NBA"
     ]
 )
 
@@ -581,6 +774,218 @@ elif page == "Équipes NBA":
             "Classement trié par pourcentage de victoires. "
             "Les égalités seront à départager selon les critères officiels NBA."
         )
+
+
+
+
+# --------------------------------------------------
+# PREDICTIONS NBA - ADVERSAIRE AUTOMATIQUE
+# --------------------------------------------------
+
+elif page == "Prédictions NBA":
+
+    st.header("🔮 Prédictions NBA")
+    st.caption(
+        "Estimations statistiques des performances du prochain match, "
+        "avec identification automatique de l'adversaire."
+    )
+
+    teams = get_nba_teams()
+    if not teams:
+        st.error("Impossible de récupérer les équipes NBA.")
+        st.stop()
+
+    team_names = [team["name"] for team in teams]
+    selected_team_name = st.selectbox(
+        "Équipe du joueur",
+        team_names,
+        key="prediction_team_auto"
+    )
+    selected_team = next(team for team in teams if team["name"] == selected_team_name)
+
+    roster = get_team_roster(selected_team["id"])
+    if not roster:
+        st.warning("Aucun joueur disponible pour cette équipe.")
+        st.stop()
+
+    player_names = [player["name"] for player in roster]
+    selected_player_name = st.selectbox(
+        "Joueur à analyser",
+        player_names,
+        key="prediction_player_auto"
+    )
+    selected_player = next(
+        player for player in roster if player["name"] == selected_player_name
+    )
+
+    next_game = get_team_next_game(selected_team["id"])
+    if next_game:
+        game_date = next_game["date"].strftime("%d/%m/%Y à %H:%M UTC")
+        home_away_text = (
+            "à domicile" if next_game["home_away"] == "home"
+            else "à l'extérieur" if next_game["home_away"] == "away"
+            else ""
+        )
+        st.success(
+            f"Prochain match détecté : **{selected_team_name} contre "
+            f"{next_game['opponent']}** — {game_date} {home_away_text}"
+        )
+        opponent_name = next_game["opponent"]
+    else:
+        opponent_name = None
+        st.warning(
+            "Aucun prochain match n'a été trouvé dans le calendrier ESPN. "
+            "Les projections resteront basées sur les statistiques du joueur, "
+            "sans ajustement défensif."
+        )
+
+    player_stats = get_player_gamelog(selected_player["id"])
+    if player_stats.empty:
+        st.warning("Les statistiques de ce joueur ne sont pas disponibles.")
+        st.stop()
+
+    for column in ["PTS", "REB", "AST", "MIN", "3PM", "3PA"]:
+        player_stats[column] = pd.to_numeric(player_stats[column], errors="coerce")
+
+    prediction_stats = ["PTS", "REB", "AST", "3PM"]
+    prediction_labels = {
+        "PTS": "Points",
+        "REB": "Rebonds",
+        "AST": "Passes décisives",
+        "3PM": "Tirs à 3 points réussis"
+    }
+
+    def estimate_next_game(frame, stat):
+        values = frame[stat].dropna().head(20)
+        if values.empty:
+            return None, 0, None
+
+        weighted_total = 0.0
+        weight_total = 0.0
+        for window, weight in [(5, 0.50), (10, 0.30), (20, 0.20)]:
+            window_values = values.head(window)
+            if not window_values.empty:
+                weighted_total += float(window_values.mean()) * weight
+                weight_total += weight
+
+        estimate = weighted_total / weight_total if weight_total else None
+        recent = values.head(10)
+        sample_size = len(recent)
+        mean_value = float(recent.mean()) if sample_size else 0.0
+        std_value = float(recent.std(ddof=0)) if sample_size else 0.0
+        coefficient = std_value / mean_value if sample_size >= 2 and mean_value > 0 else None
+
+        sample_score = min(sample_size / 10, 1.0) * 60
+        stability_score = (
+            40 * max(0.0, 1.0 - min(coefficient, 1.0))
+            if coefficient is not None else 20.0
+        )
+        return estimate, round(sample_score + stability_score), coefficient
+
+    defense_profile = None
+    league_averages = None
+    if opponent_name:
+        defense_profile, league_averages = get_team_defensive_profile(opponent_name)
+        if defense_profile:
+            st.subheader(f"🛡️ Profil défensif de {opponent_name}")
+            defense_rows = []
+            for metric, value in defense_profile.items():
+                average = league_averages.get(metric)
+                difference = ((value / average) - 1) * 100 if average else None
+                defense_rows.append({
+                    "Indicateur": metric,
+                    "Adversaire": round(value, 2),
+                    "Moyenne NBA": round(average, 2) if average is not None else "N/D",
+                    "Écart à la moyenne": f"{difference:+.1f} %" if difference is not None else "N/D"
+                })
+            st.dataframe(pd.DataFrame(defense_rows), use_container_width=True, hide_index=True)
+        else:
+            st.warning(
+                "Le calendrier a identifié l'adversaire, mais les statistiques défensives "
+                "NBA Stats ne sont pas accessibles actuellement. Les estimations ne seront "
+                "pas ajustées."
+            )
+
+    prediction_rows = []
+    for stat in prediction_stats:
+        base_estimate, stability, coefficient = estimate_next_game(player_stats, stat)
+        if base_estimate is None:
+            continue
+        adjusted_estimate, defense_note = adjust_projection_for_defense(
+            base_estimate, stat, defense_profile, league_averages
+        )
+        prediction_rows.append({
+            "Statistique": prediction_labels[stat],
+            "Projection de base": round(base_estimate, 1),
+            "Projection ajustée": round(adjusted_estimate, 1),
+            "Indice de stabilité /100": stability,
+            "Impact défensif": defense_note
+        })
+
+    if prediction_rows:
+        st.subheader(f"📈 Projections de {selected_player_name}")
+        columns = st.columns(4)
+        by_stat = {row["Statistique"]: row for row in prediction_rows}
+        for column, stat in zip(columns, prediction_stats):
+            row = by_stat.get(prediction_labels[stat])
+            with column:
+                if row:
+                    suffix = "pts" if stat == "PTS" else "reb" if stat == "REB" else "passes" if stat == "AST" else "3PM"
+                    column.metric(
+                        prediction_labels[stat],
+                        f"{row['Projection ajustée']:.1f} {suffix}",
+                        delta=f"{row['Projection ajustée'] - row['Projection de base']:+.1f} vs base"
+                    )
+                    column.caption(f"Stabilité : {row['Indice de stabilité /100']}/100")
+                else:
+                    column.metric(prediction_labels[stat], "N/D")
+
+        st.dataframe(pd.DataFrame(prediction_rows), use_container_width=True, hide_index=True)
+        st.info(
+            "Méthode : moyenne pondérée des 5, 10 et 20 derniers matchs "
+            "(50 %, 30 % et 20 %). L'ajustement défensif est volontairement limité "
+            "à ±10 %. L'indice de stabilité est descriptif et ne représente pas "
+            "une probabilité de réussite."
+        )
+    else:
+        st.info("Pas assez de statistiques disponibles pour produire des projections.")
+
+    st.subheader("Fréquence historique de dépassement d'un seuil")
+    probability_stat = st.selectbox(
+        "Statistique à étudier",
+        prediction_stats,
+        format_func=lambda value: prediction_labels[value],
+        key="auto_prediction_probability_stat"
+    )
+    default_thresholds = {"PTS": 20.0, "REB": 8.0, "AST": 5.0, "3PM": 2.0}
+    probability_threshold = st.number_input(
+        "Seuil à dépasser",
+        min_value=0.0,
+        value=default_thresholds[probability_stat],
+        step=1.0,
+        key=f"auto_prediction_threshold_{probability_stat}"
+    )
+    probability_values = player_stats[probability_stat].dropna().head(20)
+    if not probability_values.empty:
+        hits = int((probability_values > probability_threshold).sum())
+        rate = hits / len(probability_values) * 100
+        st.metric(
+            "Fréquence observée sur les 20 derniers matchs disponibles",
+            f"{rate:.1f} %"
+        )
+        st.caption(
+            f"Seuil dépassé dans {hits} match(s) sur {len(probability_values)}. "
+            "Cette fréquence historique n'est pas une probabilité calibrée pour le prochain match."
+        )
+    else:
+        st.info("Aucune donnée disponible pour cette statistique.")
+
+    st.subheader("Historique récent du joueur")
+    st.dataframe(
+        player_stats.head(20),
+        use_container_width=True,
+        hide_index=True
+    )
 
 
 
@@ -920,143 +1325,7 @@ elif page == "Analyse des joueurs":
     else:
         st.info("Aucune donnée disponible pour construire ce graphique.")
 
-    # --------------------------------------------------
-    # MODULE DE PREDICTION INDIVIDUELLE (BASELINE STATISTIQUE)
-    # --------------------------------------------------
-
-    st.divider()
-    st.header("🔮 Prédiction des performances — prochain match")
-    st.write(
-        "Estimations statistiques construites à partir des performances récentes. "
-        "Elles ne tiennent pas encore compte de l'adversaire, du temps de jeu prévu, "
-        "des blessures ou des compositions confirmées."
-    )
-
-    prediction_stats = ["PTS", "REB", "AST", "3PM"]
-    prediction_labels = {
-        "PTS": "Points",
-        "REB": "Rebonds",
-        "AST": "Passes décisives",
-        "3PM": "Tirs à 3 points réussis"
-    }
-
-    def estimate_next_game(frame, stat):
-        """Estimation pondérée des moyennes récentes, sans modèle entraîné."""
-        values = frame[stat].dropna().head(20)
-        if values.empty:
-            return None, 0, None
-
-        windows = [(5, 0.50), (10, 0.30), (20, 0.20)]
-        weighted_total = 0.0
-        weight_total = 0.0
-        for window, weight in windows:
-            window_values = values.head(window)
-            if not window_values.empty:
-                weighted_total += float(window_values.mean()) * weight
-                weight_total += weight
-
-        estimate = weighted_total / weight_total if weight_total else None
-        recent = values.head(10)
-        sample_size = len(recent)
-        mean_value = float(recent.mean()) if sample_size else 0.0
-        std_value = float(recent.std(ddof=0)) if sample_size else 0.0
-
-        if sample_size >= 2 and mean_value > 0:
-            coefficient = std_value / mean_value
-        else:
-            coefficient = None
-
-        # Indice descriptif de stabilité (pas une probabilité de réussite).
-        sample_score = min(sample_size / 10, 1.0) * 60
-        if coefficient is None:
-            stability_score = 20.0
-        else:
-            stability_score = 40 * max(0.0, 1.0 - min(coefficient, 1.0))
-        confidence_index = round(sample_score + stability_score)
-
-        return estimate, confidence_index, coefficient
-
-    prediction_rows = []
-    for stat in prediction_stats:
-        estimate, confidence_index, coefficient = estimate_next_game(stats, stat)
-        if estimate is not None:
-            if confidence_index >= 75:
-                confidence_label = "Indice de stabilité élevé"
-            elif confidence_index >= 50:
-                confidence_label = "Indice de stabilité moyen"
-            else:
-                confidence_label = "Indice de stabilité faible"
-
-            prediction_rows.append({
-                "Statistique": prediction_labels[stat],
-                "Estimation prochain match": round(estimate, 1),
-                "Indice de stabilité /100": confidence_index,
-                "Lecture": confidence_label
-            })
-
-    if prediction_rows:
-        prediction_col1, prediction_col2, prediction_col3, prediction_col4 = st.columns(4)
-        prediction_by_stat = {row["Statistique"]: row for row in prediction_rows}
-        prediction_columns = [prediction_col1, prediction_col2, prediction_col3, prediction_col4]
-        for column, stat in zip(prediction_columns, prediction_stats):
-            label = prediction_labels[stat]
-            row = prediction_by_stat.get(label)
-            with column:
-                if row:
-                    unit_label = "pts" if stat == "PTS" else "reb" if stat == "REB" else "passes" if stat == "AST" else "3PM"
-                    st.metric(label, f"{row['Estimation prochain match']:.1f} {unit_label}")
-                    st.caption(row["Lecture"])
-                else:
-                    st.metric(label, "N/D")
-
-        st.subheader("Détail des estimations")
-        st.dataframe(
-            pd.DataFrame(prediction_rows),
-            use_container_width=True,
-            hide_index=True
-        )
-
-        st.subheader("Estimer la fréquence de dépassement d'un seuil")
-        probability_stat = st.selectbox(
-            "Statistique à étudier",
-            prediction_stats,
-            format_func=lambda value: prediction_labels[value],
-            key="prediction_probability_stat"
-        )
-        probability_values = stats[probability_stat].dropna().head(20)
-        default_prediction_thresholds = {"PTS": 20.0, "REB": 8.0, "AST": 5.0, "3PM": 2.0}
-        probability_threshold = st.number_input(
-            "Seuil à dépasser",
-            min_value=0.0,
-            value=default_prediction_thresholds[probability_stat],
-            step=1.0,
-            key=f"prediction_probability_threshold_{probability_stat}"
-        )
-
-        if not probability_values.empty:
-            historical_hits = int((probability_values > probability_threshold).sum())
-            historical_rate = historical_hits / len(probability_values) * 100
-            st.metric(
-                "Fréquence observée sur les 20 derniers matchs disponibles",
-                f"{historical_rate:.1f} %",
-                help="Fréquence historique brute : ce n'est pas une probabilité prédictive calibrée pour le prochain match."
-            )
-            st.caption(
-                f"Le joueur a dépassé ce seuil lors de {historical_hits} match(s) sur "
-                f"{len(probability_values)}. Les matchs exactement au seuil ne sont pas comptés."
-            )
-        else:
-            st.info("Pas assez de données pour calculer cette fréquence.")
-
-        st.info(
-            "Méthode actuelle : moyenne pondérée des moyennes des 5, 10 et 20 derniers matchs "
-            "(poids respectifs : 50 %, 30 % et 20 %). L'indice de stabilité est un repère "
-            "descriptif basé sur le volume de données et leur dispersion ; ce n'est pas une "
-            "probabilité de justesse. Cette première version ne remplace pas un modèle "
-            "entraîné et validé sur des saisons historiques."
-        )
-    else:
-        st.info("Pas assez de statistiques disponibles pour produire une estimation.")
+    # Les prédictions sont désormais regroupées dans la section dédiée « Prédictions NBA ».
 
     st.subheader("Évolution des points")
 
