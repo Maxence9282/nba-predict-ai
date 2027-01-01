@@ -118,25 +118,80 @@ def get_nba_games(game_date=None):
 # ÉQUIPES NBA
 # --------------------------------------------------
 
+
+# --------------------------------------------------
+# CLASSEMENT NBA - 30 EQUIPES
+# --------------------------------------------------
+
 @st.cache_data(ttl=3600)
-def get_nba_teams():
-    data = get_json(f"{BASE_URL}/teams")
+def get_nba_standings():
 
-    teams = []
+    url = "https://site.api.espn.com/apis/v2/sports/basketball/nba/standings"
 
-    sports = data.get("sports", [])
-    for sport in sports:
-        for league in sport.get("leagues", []):
-            for team in league.get("teams", []):
-                info = team.get("team", team)
+    data = get_json(url)
 
-                if info.get("id"):
-                    teams.append({
-                        "id": str(info["id"]),
-                        "name": info.get("displayName", "Équipe inconnue")
-                    })
+    rows = []
 
-    return sorted(teams, key=lambda x: x["name"])
+    def get_stat(stats, *names):
+        for stat in stats:
+            if stat.get("name") in names:
+                return (
+                    stat.get("displayValue")
+                    or stat.get("value")
+                    or "—"
+                )
+        return "—"
+
+    def explore(node, conference=""):
+
+        if not isinstance(node, dict):
+            return
+
+        name = node.get("name", conference)
+
+        if "eastern" in name.lower():
+            conference = "Est"
+        elif "western" in name.lower():
+            conference = "Ouest"
+
+        standings = node.get("standings", {})
+        entries = standings.get("entries", [])
+
+        for rank, entry in enumerate(entries, start=1):
+
+            team = entry.get("team", {})
+            stats = entry.get("stats", [])
+
+            if not isinstance(stats, list):
+                stats = []
+
+            rows.append({
+                "Conférence": conference or "NBA",
+                "Rang": rank,
+                "Équipe": team.get(
+                    "displayName",
+                    "Équipe inconnue"
+                ),
+                "Victoires": get_stat(stats, "wins"),
+                "Défaites": get_stat(stats, "losses"),
+                "Pourcentage": get_stat(stats, "winPercent"),
+                "Matchs de retard": get_stat(
+                    stats, "gamesBehind"
+                ),
+                "Série": get_stat(stats, "streak"),
+                "10 derniers matchs": get_stat(
+                    stats, "Last Ten Games",
+                    "last10Games"
+                )
+            })
+
+        for child in node.get("children", []):
+            explore(child, conference)
+
+    explore(data)
+
+    return pd.DataFrame(rows)
+
 
 
 # --------------------------------------------------
@@ -406,42 +461,95 @@ elif page == "Matchs NBA":
 # ÉQUIPES NBA
 # --------------------------------------------------
 
+
+# --------------------------------------------------
+# CLASSEMENT NBA
+# --------------------------------------------------
+
 elif page == "Équipes NBA":
 
-    st.header("🏆 Équipes NBA")
+    st.header("🏆 Classement NBA")
 
-    teams = get_nba_teams()
+    st.caption(
+        "Classement des 30 franchises NBA "
+        "par conférence."
+    )
 
-    if not teams:
-        st.error("Impossible de récupérer les équipes NBA.")
+    if st.button("🔄 Actualiser le classement"):
+
+        get_nba_standings.clear()
+        st.rerun()
+
+    standings = get_nba_standings()
+
+    if standings.empty:
+
+        st.error(
+            "Le classement NBA est momentanément "
+            "indisponible. Réessaie plus tard."
+        )
+
     else:
-        team_names = [team["name"] for team in teams]
 
-        selected_name = st.selectbox(
-            "Sélectionner une équipe",
-            team_names
+        st.success(
+            f"{len(standings)} équipes récupérées."
         )
 
-        selected_team = next(
-            team for team in teams
-            if team["name"] == selected_name
+        st.caption(
+            "Données récupérées depuis ESPN. "
+            "Actualisation automatique toutes les heures."
         )
 
-        st.subheader(selected_name)
+        tab_est, tab_ouest = st.tabs([
+            "🏀 Conférence Est",
+            "🏀 Conférence Ouest"
+        ])
 
-        roster = get_team_roster(selected_team["id"])
+        columns = [
+            "Rang",
+            "Équipe",
+            "Victoires",
+            "Défaites",
+            "Pourcentage",
+            "Matchs de retard",
+            "Série",
+            "10 derniers matchs"
+        ]
 
-        if roster:
-            roster_df = pd.DataFrame(roster)
-            roster_df.columns = ["ID joueur", "Nom du joueur"]
+        with tab_est:
 
-            st.dataframe(
-                roster_df[["Nom du joueur"]],
-                use_container_width=True,
-                hide_index=True
-            )
-        else:
-            st.warning("Effectif indisponible pour cette équipe.")
+            east = standings[
+                standings["Conférence"] == "Est"
+            ]
+
+            if not east.empty:
+                st.dataframe(
+                    east[columns],
+                    use_container_width=True,
+                    hide_index=True
+                )
+            else:
+                st.warning(
+                    "Classement de l'Est indisponible."
+                )
+
+        with tab_ouest:
+
+            west = standings[
+                standings["Conférence"] == "Ouest"
+            ]
+
+            if not west.empty:
+                st.dataframe(
+                    west[columns],
+                    use_container_width=True,
+                    hide_index=True
+                )
+            else:
+                st.warning(
+                    "Classement de l'Ouest indisponible."
+                )
+
 
 
 # --------------------------------------------------
