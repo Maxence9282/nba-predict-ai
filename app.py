@@ -3,6 +3,7 @@ import streamlit as st
 import pandas as pd
 import requests
 import re
+import unicodedata
 import plotly.express as px
 from datetime import date
 
@@ -275,7 +276,7 @@ def get_team_roster(team_id):
 
 
 @st.cache_data(ttl=1800)
-def get_player_gamelog(player_id):
+def get_player_gamelog(player_id, include_opponent_details=False):
     url = f"{WEB_URL}/athletes/{player_id}/gamelog"
     data = get_json(url)
 
@@ -346,7 +347,7 @@ def get_player_gamelog(player_id):
                     except ValueError:
                         pass
 
-                opponent = metadata.get("opponent", {})
+                opponent = metadata.get("opponent") or game.get("opponent") or {}
                 if isinstance(opponent, dict):
                     opponent_name = (
                         opponent.get("displayName")
@@ -374,16 +375,42 @@ def get_player_gamelog(player_id):
                     "3PM": three_made,
                     "3PA": three_attempted
                 })
+                if include_opponent_details:
+                    opponent_info = opponent if isinstance(opponent, dict) else {}
+                    nested = opponent_info.get("team")
+                    if isinstance(nested, dict):
+                        opponent_info = {**opponent_info, **nested}
+                    rows[-1].update({
+                        "_event_id": event_id,
+                        "_opponent_id": str(opponent_info.get("id") or ""),
+                        "_opponent_aliases": tuple(
+                            str(opponent_info[key])
+                            for key in ("displayName", "shortDisplayName", "name",
+                                        "abbreviation")
+                            if opponent_info.get(key)
+                        )
+                    })
+                    if not rows[-1]["Adversaire"]:
+                        rows[-1]["Adversaire"] = (
+                            opponent_info.get("displayName")
+                            or opponent_info.get("abbreviation") or ""
+                        )
 
     df = pd.DataFrame(rows)
 
     if df.empty:
         return df
 
-    df = df.drop_duplicates(
-        subset=["Date"],
-        keep="first"
-    )
+    if include_opponent_details:
+        # Un identifiant de rencontre est plus précis que la seule date.
+        with_id = df[df["_event_id"] != ""].drop_duplicates("_event_id")
+        without_id = df[df["_event_id"] == ""].drop_duplicates(["Date", "Adversaire"])
+        df = pd.concat([with_id, without_id], ignore_index=True)
+    else:
+        df = df.drop_duplicates(
+            subset=["Date"],
+            keep="first"
+        )
 
     return df.sort_values(
         "Date",
@@ -423,11 +450,14 @@ def get_team_next_game(team_id):
         competitors = competition.get("competitors", [])
         opponent = None
         selected_id = str(team_id)
+        if not any(str(c.get("team", {}).get("id", "")) == selected_id
+                   for c in competitors):
+            continue
 
         for competitor in competitors:
             team_info = competitor.get("team", {})
             competitor_id = str(team_info.get("id", ""))
-            if competitor_id != selected_id:
+            if competitor_id and competitor_id != selected_id:
                 opponent = team_info
                 break
 
@@ -436,6 +466,13 @@ def get_team_next_game(team_id):
                 "date": event_date,
                 "opponent": opponent.get("displayName") or opponent.get("name") or "Adversaire inconnu",
                 "opponent_abbreviation": opponent.get("abbreviation", ""),
+                "opponent_id": str(opponent.get("id") or ""),
+                "opponent_aliases": tuple(
+                    str(opponent[key])
+                    for key in ("displayName", "shortDisplayName", "name",
+                                "abbreviation")
+                    if opponent.get(key)
+                ),
                 "home_away": next(
                     (c.get("homeAway", "") for c in competitors
                      if str(c.get("team", {}).get("id", "")) == selected_id),
@@ -621,6 +658,82 @@ def adjust_projection_for_defense(base_estimate, stat, profile, league_averages)
     else:
         note = "Défense proche de la moyenne NBA"
     return adjusted, note
+
+
+# --------------------------------------------------
+# HISTORIQUE DES CONFRONTATIONS
+# --------------------------------------------------
+
+def normalize_team_name(value):
+    """Correspondance exacte après normalisation, sans recherche partielle."""
+    value = unicodedata.normalize("NFKD", str(value or "").casefold())
+    return "".join(char for char in value if char.isalnum())
+
+
+def get_head_to_head(frame, next_game, limit=5):
+    """Derniers matchs joués contre l'adversaire identifié par ESPN."""
+    if frame.empty or not next_game or "Adversaire" not in frame:
+        return frame.iloc[0:0].copy()
+
+    target_id = str(next_game.get("opponent_id") or "")
+    aliases = {
+        normalize_team_name(name)
+        for name in (
+            next_game.get("opponent"),
+            next_game.get("opponent_abbreviation"),
+            *next_game.get("opponent_aliases", ())
+        )
+        if name
+    }
+    # Ne pas utiliser des noms de ville ambigus (Los Angeles, New York...).
+    # Les noms courts, sigles et noms complets restent autorisés.
+    aliases -= {"losangeles", "la", "newyork", "ny"}
+
+    def is_opponent(row):
+        row_id = str(row.get("_opponent_id") or "")
+        if target_id and row_id:
+            return target_id == row_id
+        row_aliases = {
+            normalize_team_name(name)
+            for name in (row.get("Adversaire"), *row.get("_opponent_aliases", ()))
+            if name
+        }
+        return bool(row_aliases & aliases)
+
+    matches = frame.loc[frame.apply(is_opponent, axis=1)].copy()
+    if matches.empty:
+        return matches
+    matches["_played_at"] = matches["Date"].apply(
+        lambda value: pd.to_datetime(value, utc=True, errors="coerce")
+    )
+    now = pd.Timestamp.now(tz="UTC")
+    played = matches["_played_at"].notna() & (matches["_played_at"] < now)
+    stat_cols = [col for col in ("PTS", "REB", "AST", "3PM") if col in matches]
+    if not stat_cols:
+        return matches.iloc[0:0]
+    played &= matches[stat_cols].notna().any(axis=1)
+    if "MIN" in matches:
+        # Exclure les matchs explicitement sans temps de jeu, mais garder
+        # ceux dont le temps de jeu n'est pas renseigné.
+        played &= matches["MIN"].isna() | (matches["MIN"] > 0) | (
+            matches[stat_cols].fillna(0).gt(0).any(axis=1)
+        )
+    return matches.loc[played].sort_values(
+        "_played_at", ascending=False
+    ).head(limit).reset_index(drop=True)
+
+
+def adjust_projection_for_head_to_head(base, defense_adjusted, confrontations, stat):
+    """Signal historique limité : au moins 3 observations, variation max 5 %."""
+    if stat not in confrontations:
+        return defense_adjusted, "Historique insuffisant"
+    values = confrontations[stat].dropna()
+    if len(values) < 3 or base <= 0:
+        return defense_adjusted, "Historique insuffisant pour ajuster" if len(values) < 3 else "Base nulle : pas d’ajustement"
+    ratio = float(values.mean()) / base
+    factor = max(0.95, min(1.05, 1 + 0.20 * (ratio - 1)))
+    return defense_adjusted * factor, f"{(factor - 1)*100:+.1f} % ({len(values)} matchs)"
+
 
 # --------------------------------------------------
 # INTERFACE
@@ -884,7 +997,9 @@ elif page == "Prédictions NBA":
             "sans ajustement défensif."
         )
 
-    player_stats = get_player_gamelog(selected_player["id"])
+    player_stats = get_player_gamelog(
+        selected_player["id"], include_opponent_details=True
+    )
     if player_stats.empty:
         st.warning("Les statistiques de ce joueur ne sont pas disponibles.")
         st.stop()
@@ -927,6 +1042,66 @@ elif page == "Prédictions NBA":
         )
         return estimate, round(sample_score + stability_score), coefficient
 
+    confrontations = get_head_to_head(player_stats, next_game)
+
+    st.subheader("🤝 Historique contre le prochain adversaire")
+    if not opponent_name:
+        st.info("Aucun adversaire identifié : historique des confrontations indisponible.")
+    elif confrontations.empty:
+        st.info(
+            f"Aucune confrontation exploitable contre {opponent_name} dans "
+            "l'historique ESPN disponible pour ce joueur. Cela ne signifie "
+            "pas qu'il n'a jamais affronté cette équipe."
+        )
+    else:
+        st.write(
+            f"**{len(confrontations)} confrontation(s) récente(s) disponible(s) "
+            f"contre {opponent_name}.**"
+        )
+        comparison = []
+        for stat in prediction_stats:
+            recent = player_stats[stat].dropna().head(20)
+            head = confrontations[stat].dropna()
+            a = float(recent.mean()) if not recent.empty else None
+            b = float(head.mean()) if not head.empty else None
+            comparison.append({
+                "Statistique": prediction_labels[stat],
+                "Moyenne récente (max. 20)": round(a, 1) if a is not None else None,
+                "Moyenne contre l'adversaire": round(b, 1) if b is not None else None,
+                "Écart par match": round(b - a, 1) if a is not None and b is not None else None,
+                "Matchs récents renseignés": len(recent),
+                "Confrontations renseignées": len(head)
+            })
+        st.dataframe(pd.DataFrame(comparison), use_container_width=True, hide_index=True)
+        detail = confrontations[["Date", "Adversaire", "PTS", "REB", "AST", "3PM", "MIN"]].copy()
+        detail["Date"] = confrontations["_played_at"].dt.strftime("%d/%m/%Y")
+        st.dataframe(detail, use_container_width=True, hide_index=True)
+
+        h2h_stat = st.selectbox(
+            "Statistique à visualiser",
+            prediction_stats,
+            format_func=lambda value: prediction_labels[value],
+            key="h2h_chart_stat"
+        )
+        chart = confrontations.dropna(subset=[h2h_stat]).iloc[::-1].copy()
+        if not chart.empty:
+            chart["Match"] = chart["_played_at"].dt.strftime("%d/%m/%Y")
+            fig_h2h = px.bar(
+                chart, x="Match", y=h2h_stat,
+                labels={h2h_stat: prediction_labels[h2h_stat]},
+                title=f"{prediction_labels[h2h_stat]} contre {opponent_name}"
+            )
+            fig_h2h.update_xaxes(type="category")
+            st.plotly_chart(fig_h2h, use_container_width=True)
+        else:
+            st.info("Cette statistique n'est pas renseignée pour ces confrontations.")
+        st.caption(
+            "Au maximum 5 confrontations issues de l'historique ESPN reçu "
+            "(pas nécessairement plusieurs saisons). Une donnée manquante "
+            "n'est pas comptée comme zéro. Les moyennes récentes peuvent "
+            "inclure certaines de ces confrontations."
+        )
+
     defense_profile = None
     league_averages = None
     if opponent_name:
@@ -947,8 +1122,9 @@ elif page == "Prédictions NBA":
         else:
             st.warning(
                 "Le calendrier a identifié l'adversaire, mais les statistiques défensives "
-                "NBA Stats ne sont pas accessibles actuellement. Les estimations ne seront "
-                "pas ajustées."
+                "NBA Stats ne sont pas accessibles actuellement. Aucun ajustement "
+                "défensif ne sera appliqué ; l'historique des confrontations "
+                "peut néanmoins être utilisé séparément."
             )
 
     prediction_rows = []
@@ -959,12 +1135,17 @@ elif page == "Prédictions NBA":
         adjusted_estimate, defense_note = adjust_projection_for_defense(
             base_estimate, stat, defense_profile, league_averages
         )
+        final_estimate, h2h_note = adjust_projection_for_head_to_head(
+            base_estimate, adjusted_estimate, confrontations, stat
+        )
         prediction_rows.append({
             "Statistique": prediction_labels[stat],
             "Projection de base": round(base_estimate, 1),
-            "Projection ajustée": round(adjusted_estimate, 1),
+            "Après défense": round(adjusted_estimate, 1),
+            "Projection ajustée": round(final_estimate, 1),
             "Indice de stabilité /100": stability,
-            "Impact défensif": defense_note
+            "Impact défensif": defense_note,
+            "Impact confrontations": h2h_note
         })
 
     if prediction_rows:
@@ -989,7 +1170,11 @@ elif page == "Prédictions NBA":
         st.info(
             "Méthode : moyenne pondérée des 5, 10 et 20 derniers matchs "
             "(50 %, 30 % et 20 %). L'ajustement défensif est volontairement limité "
-            "à ±10 %. L'indice de stabilité est descriptif et ne représente pas "
+            "à ±10 %. Le signal des confrontations applique ensuite 20 % de "
+            "l'écart relatif entre leur moyenne et la projection de base, "
+            "limité à ±5 %, uniquement avec au moins 3 valeurs renseignées. "
+            "Ces réglages sont heuristiques et non validés sur des saisons historiques. "
+            "L'indice de stabilité est descriptif et ne représente pas "
             "une probabilité de réussite."
         )
     else:
@@ -1027,7 +1212,7 @@ elif page == "Prédictions NBA":
 
     st.subheader("Historique récent du joueur")
     st.dataframe(
-        player_stats.head(20),
+        player_stats[["Date", "Adversaire", "PTS", "REB", "AST", "MIN", "3PM", "3PA"]].head(20),
         use_container_width=True,
         hide_index=True
     )
