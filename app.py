@@ -183,97 +183,123 @@ def get_team_roster(team_id):
 # STATISTIQUES DES JOUEURS
 # --------------------------------------------------
 
+
 @st.cache_data(ttl=1800)
 def get_player_gamelog(player_id):
     url = f"{WEB_URL}/athletes/{player_id}/gamelog"
     data = get_json(url)
 
-    labels = (
-        data.get("labels")
-        or data.get("names")
-        or []
-    )
+    if not data:
+        return pd.DataFrame()
 
-    events = data.get("events", [])
+    # ESPN utilise généralement "names" pour les statistiques.
+    labels = data.get("names") or data.get("labels") or []
 
-    # Certaines réponses ESPN placent les événements
-    # dans des catégories ou des types de saison.
-    if not events:
-        def find_events(obj):
-            if isinstance(obj, dict):
-                if isinstance(obj.get("events"), list):
-                    return obj["events"]
-
-                for value in obj.values():
-                    result = find_events(value)
-                    if result:
-                        return result
-
-            elif isinstance(obj, list):
-                for item in obj:
-                    result = find_events(item)
-                    if result:
-                        return result
-
-            return []
-
-        events = find_events(data)
+    # Informations générales des matchs, indexées par ID.
+    game_metadata = data.get("events", {})
 
     rows = []
 
-    for event in events:
-        if not isinstance(event, dict):
-            continue
+    # Les statistiques sont rangées dans seasonTypes/categories/events.
+    for season in data.get("seasonTypes", []):
+        for category in season.get("categories", []):
+            for game in category.get("events", []):
 
-        stats = event.get("stats", [])
+                event_id = str(game.get("eventId", ""))
+                metadata = (
+                    game_metadata.get(event_id, {})
+                    if isinstance(game_metadata, dict)
+                    else {}
+                )
 
-        # ESPN peut fournir les statistiques sous forme
-        # de liste de valeurs ou de dictionnaire.
-        if isinstance(stats, list):
-            values = dict(zip(labels, stats))
-        elif isinstance(stats, dict):
-            values = stats
-        else:
-            values = {}
+                raw_stats = game.get("stats", [])
 
-        def find_stat(*possible_names):
-            for name in possible_names:
-                if name in values:
-                    return number_value(values[name])
+                if isinstance(raw_stats, list):
+                    values = dict(zip(labels, raw_stats))
+                elif isinstance(raw_stats, dict):
+                    values = raw_stats
+                else:
+                    values = {}
 
-            return None
+                def find_stat(*names):
+                    for name in names:
+                        if name in values:
+                            return number_value(values[name])
+                    return None
 
-        opponent = (
-            event.get("opponent", {}).get("displayName")
-            if isinstance(event.get("opponent"), dict)
-            else event.get("opponent", "")
-        )
+                # Certaines versions ESPN regroupent les tirs réussis
+                # et tentés dans une seule valeur, par exemple 3-8.
+                three_made = find_stat(
+                    "threePointFieldGoalsMade",
+                    "3PM"
+                )
+                three_attempted = find_stat(
+                    "threePointFieldGoalsAttempted",
+                    "3PA"
+                )
 
-        date = (
-            event.get("date")
-            or event.get("gameDate")
-            or ""
-        )
+                combined = (
+                    values.get(
+                        "threePointFieldGoalsMade-threePointFieldGoalsAttempted"
+                    )
+                    or values.get("3PT")
+                    or values.get("3P")
+                )
 
-        rows.append({
-            "Date": date,
-            "Adversaire": opponent,
-            "PTS": find_stat("PTS", "points"),
-            "REB": find_stat("REB", "rebounds"),
-            "AST": find_stat("AST", "assists"),
-            "MIN": find_stat("MIN", "minutes"),
-            "3PM": find_stat("3PM", "threePointFieldGoalsMade"),
-            "3PA": find_stat("3PA", "threePointFieldGoalsAttempted")
-        })
+                if combined and "-" in str(combined):
+                    try:
+                        made, attempted = str(combined).split("-", 1)
+                        if three_made is None:
+                            three_made = number_value(made)
+                        if three_attempted is None:
+                            three_attempted = number_value(attempted)
+                    except ValueError:
+                        pass
+
+                opponent = metadata.get("opponent", {})
+                if isinstance(opponent, dict):
+                    opponent_name = (
+                        opponent.get("displayName")
+                        or opponent.get("abbreviation")
+                        or ""
+                    )
+                else:
+                    opponent_name = str(opponent or "")
+
+                game_date = (
+                    metadata.get("gameDate")
+                    or metadata.get("date")
+                    or game.get("gameDate")
+                    or game.get("date")
+                    or ""
+                )
+
+                rows.append({
+                    "Date": game_date,
+                    "Adversaire": opponent_name,
+                    "PTS": find_stat("points", "PTS"),
+                    "REB": find_stat("totalRebounds", "rebounds", "REB"),
+                    "AST": find_stat("assists", "AST"),
+                    "MIN": find_stat("minutes", "MIN"),
+                    "3PM": three_made,
+                    "3PA": three_attempted
+                })
 
     df = pd.DataFrame(rows)
 
     if df.empty:
         return df
 
-    df = df.drop_duplicates(subset=["Date"], keep="first")
+    df = df.drop_duplicates(
+        subset=["Date"],
+        keep="first"
+    )
 
-    return df
+    return df.sort_values(
+        "Date",
+        ascending=False
+    ).reset_index(drop=True)
+
 
 
 # --------------------------------------------------
