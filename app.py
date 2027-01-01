@@ -466,13 +466,17 @@ elif page == "Matchs NBA":
 # CLASSEMENT NBA
 # --------------------------------------------------
 
+
+# --------------------------------------------------
+# CLASSEMENT GENERAL NBA
+# --------------------------------------------------
+
 elif page == "Équipes NBA":
 
-    st.header("🏆 Classement NBA")
+    st.header("🏆 Classement général NBA")
 
     st.caption(
-        "Classement des 30 franchises NBA "
-        "par conférence."
+        "Les 30 équipes NBA réunies dans un classement unique."
     )
 
     if st.button("🔄 Actualiser le classement"):
@@ -485,29 +489,42 @@ elif page == "Équipes NBA":
     if standings.empty:
 
         st.error(
-            "Le classement NBA est momentanément "
-            "indisponible. Réessaie plus tard."
+            "Le classement NBA est momentanément indisponible."
         )
 
     else:
 
-        st.success(
-            f"{len(standings)} équipes récupérées."
+        # Conversion du pourcentage en valeur numérique
+        def convert_percentage(value):
+            try:
+                value = str(value).replace("%", "").strip()
+                number = float(value)
+
+                if number > 1:
+                    number = number / 100
+
+                return number
+            except (ValueError, TypeError):
+                return None
+
+        standings["Pourcentage_tri"] = (
+            standings["Pourcentage"].apply(convert_percentage)
         )
 
-        st.caption(
-            "Données récupérées depuis ESPN. "
-            "Actualisation automatique toutes les heures."
-        )
+        # Classement de toutes les équipes ensemble
+        standings = standings.sort_values(
+            by="Pourcentage_tri",
+            ascending=False,
+            na_position="last"
+        ).reset_index(drop=True)
 
-        tab_est, tab_ouest = st.tabs([
-            "🏀 Conférence Est",
-            "🏀 Conférence Ouest"
-        ])
+        standings["Rang"] = range(1, len(standings) + 1)
 
-        columns = [
+        # Affichage du classement
+        display_columns = [
             "Rang",
             "Équipe",
+            "Conférence",
             "Victoires",
             "Défaites",
             "Pourcentage",
@@ -516,39 +533,20 @@ elif page == "Équipes NBA":
             "10 derniers matchs"
         ]
 
-        with tab_est:
+        st.success(
+            f"{len(standings)} équipes dans le classement général."
+        )
 
-            east = standings[
-                standings["Conférence"] == "Est"
-            ]
+        st.dataframe(
+            standings[display_columns],
+            use_container_width=True,
+            hide_index=True
+        )
 
-            if not east.empty:
-                st.dataframe(
-                    east[columns],
-                    use_container_width=True,
-                    hide_index=True
-                )
-            else:
-                st.warning(
-                    "Classement de l'Est indisponible."
-                )
-
-        with tab_ouest:
-
-            west = standings[
-                standings["Conférence"] == "Ouest"
-            ]
-
-            if not west.empty:
-                st.dataframe(
-                    west[columns],
-                    use_container_width=True,
-                    hide_index=True
-                )
-            else:
-                st.warning(
-                    "Classement de l'Ouest indisponible."
-                )
+        st.caption(
+            "Classement trié par pourcentage de victoires. "
+            "Les égalités seront à départager selon les critères officiels NBA."
+        )
 
 
 
