@@ -920,6 +920,144 @@ elif page == "Analyse des joueurs":
     else:
         st.info("Aucune donnée disponible pour construire ce graphique.")
 
+    # --------------------------------------------------
+    # MODULE DE PREDICTION INDIVIDUELLE (BASELINE STATISTIQUE)
+    # --------------------------------------------------
+
+    st.divider()
+    st.header("🔮 Prédiction des performances — prochain match")
+    st.write(
+        "Estimations statistiques construites à partir des performances récentes. "
+        "Elles ne tiennent pas encore compte de l'adversaire, du temps de jeu prévu, "
+        "des blessures ou des compositions confirmées."
+    )
+
+    prediction_stats = ["PTS", "REB", "AST", "3PM"]
+    prediction_labels = {
+        "PTS": "Points",
+        "REB": "Rebonds",
+        "AST": "Passes décisives",
+        "3PM": "Tirs à 3 points réussis"
+    }
+
+    def estimate_next_game(frame, stat):
+        """Estimation pondérée des moyennes récentes, sans modèle entraîné."""
+        values = frame[stat].dropna().head(20)
+        if values.empty:
+            return None, 0, None
+
+        windows = [(5, 0.50), (10, 0.30), (20, 0.20)]
+        weighted_total = 0.0
+        weight_total = 0.0
+        for window, weight in windows:
+            window_values = values.head(window)
+            if not window_values.empty:
+                weighted_total += float(window_values.mean()) * weight
+                weight_total += weight
+
+        estimate = weighted_total / weight_total if weight_total else None
+        recent = values.head(10)
+        sample_size = len(recent)
+        mean_value = float(recent.mean()) if sample_size else 0.0
+        std_value = float(recent.std(ddof=0)) if sample_size else 0.0
+
+        if sample_size >= 2 and mean_value > 0:
+            coefficient = std_value / mean_value
+        else:
+            coefficient = None
+
+        # Indice descriptif de stabilité (pas une probabilité de réussite).
+        sample_score = min(sample_size / 10, 1.0) * 60
+        if coefficient is None:
+            stability_score = 20.0
+        else:
+            stability_score = 40 * max(0.0, 1.0 - min(coefficient, 1.0))
+        confidence_index = round(sample_score + stability_score)
+
+        return estimate, confidence_index, coefficient
+
+    prediction_rows = []
+    for stat in prediction_stats:
+        estimate, confidence_index, coefficient = estimate_next_game(stats, stat)
+        if estimate is not None:
+            if confidence_index >= 75:
+                confidence_label = "Indice de stabilité élevé"
+            elif confidence_index >= 50:
+                confidence_label = "Indice de stabilité moyen"
+            else:
+                confidence_label = "Indice de stabilité faible"
+
+            prediction_rows.append({
+                "Statistique": prediction_labels[stat],
+                "Estimation prochain match": round(estimate, 1),
+                "Indice de stabilité /100": confidence_index,
+                "Lecture": confidence_label
+            })
+
+    if prediction_rows:
+        prediction_col1, prediction_col2, prediction_col3, prediction_col4 = st.columns(4)
+        prediction_by_stat = {row["Statistique"]: row for row in prediction_rows}
+        prediction_columns = [prediction_col1, prediction_col2, prediction_col3, prediction_col4]
+        for column, stat in zip(prediction_columns, prediction_stats):
+            label = prediction_labels[stat]
+            row = prediction_by_stat.get(label)
+            with column:
+                if row:
+                    unit_label = "pts" if stat == "PTS" else "reb" if stat == "REB" else "passes" if stat == "AST" else "3PM"
+                    st.metric(label, f"{row['Estimation prochain match']:.1f} {unit_label}")
+                    st.caption(row["Lecture"])
+                else:
+                    st.metric(label, "N/D")
+
+        st.subheader("Détail des estimations")
+        st.dataframe(
+            pd.DataFrame(prediction_rows),
+            use_container_width=True,
+            hide_index=True
+        )
+
+        st.subheader("Estimer la fréquence de dépassement d'un seuil")
+        probability_stat = st.selectbox(
+            "Statistique à étudier",
+            prediction_stats,
+            format_func=lambda value: prediction_labels[value],
+            key="prediction_probability_stat"
+        )
+        probability_values = stats[probability_stat].dropna().head(20)
+        default_prediction_thresholds = {"PTS": 20.0, "REB": 8.0, "AST": 5.0, "3PM": 2.0}
+        probability_threshold = st.number_input(
+            "Seuil à dépasser",
+            min_value=0.0,
+            value=default_prediction_thresholds[probability_stat],
+            step=1.0,
+            key=f"prediction_probability_threshold_{probability_stat}"
+        )
+
+        if not probability_values.empty:
+            historical_hits = int((probability_values > probability_threshold).sum())
+            historical_rate = historical_hits / len(probability_values) * 100
+            st.metric(
+                "Fréquence observée sur les 20 derniers matchs disponibles",
+                f"{historical_rate:.1f} %",
+                help="Fréquence historique brute : ce n'est pas une probabilité prédictive calibrée pour le prochain match."
+            )
+            st.caption(
+                f"Le joueur a dépassé ce seuil lors de {historical_hits} match(s) sur "
+                f"{len(probability_values)}. Les matchs exactement au seuil ne sont pas comptés."
+            )
+        else:
+            st.info("Pas assez de données pour calculer cette fréquence.")
+
+        st.info(
+            "Méthode actuelle : moyenne pondérée des moyennes des 5, 10 et 20 derniers matchs "
+            "(poids respectifs : 50 %, 30 % et 20 %). L'indice de stabilité est un repère "
+            "descriptif basé sur le volume de données et leur dispersion ; ce n'est pas une "
+            "probabilité de justesse. Cette première version ne remplace pas un modèle "
+            "entraîné et validé sur des saisons historiques."
+        )
+    else:
+        st.info("Pas assez de statistiques disponibles pour produire une estimation.")
+
     st.subheader("Évolution des points")
 
     points_data = stats.dropna(subset=["PTS"]).copy()
