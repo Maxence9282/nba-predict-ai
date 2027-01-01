@@ -2,11 +2,11 @@
 import streamlit as st
 import pandas as pd
 import requests
-from datetime import date
+import plotly.express as px
 
-# --------------------------------
+# --------------------------------------------------
 # CONFIGURATION
-# --------------------------------
+# --------------------------------------------------
 
 st.set_page_config(
     page_title="NBA PREDICT AI",
@@ -14,267 +14,603 @@ st.set_page_config(
     layout="wide"
 )
 
-API_URL = (
-    "https://site.api.espn.com/apis/site/v2/"
-    "sports/basketball/nba/scoreboard"
-)
+BASE_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba"
+WEB_URL = "https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba"
 
-# --------------------------------
-# STYLE ET TITRE
-# --------------------------------
+HEADERS = {
+    "User-Agent": "Mozilla/5.0"
+}
 
-st.title("🏀 NBA PREDICT AI")
-st.caption("Advanced NBA Analytics & Predictions")
 
-st.info(
-    "Notre plateforme récupère maintenant "
-    "les calendriers et résultats NBA."
-)
+# --------------------------------------------------
+# OUTILS
+# --------------------------------------------------
 
-# --------------------------------
-# RECUPERATION DES DONNEES
-# --------------------------------
+def get_json(url):
+    try:
+        response = requests.get(
+            url,
+            headers=HEADERS,
+            timeout=15
+        )
+        response.raise_for_status()
+        return response.json()
+    except Exception:
+        return {}
+
+
+def number_value(value):
+    try:
+        if value is None or value == "":
+            return None
+        return float(str(value).replace("%", "").replace(",", "."))
+    except (ValueError, TypeError):
+        return None
+
+
+# --------------------------------------------------
+# MATCHS NBA
+# --------------------------------------------------
 
 @st.cache_data(ttl=300)
-def get_nba_games(selected_date):
-
-    response = requests.get(
-        API_URL,
-        params={"dates": selected_date},
-        timeout=20
-    )
-
-    response.raise_for_status()
-    data = response.json()
+def get_nba_games():
+    data = get_json(f"{BASE_URL}/scoreboard")
 
     games = []
 
     for event in data.get("events", []):
+        competitions = event.get("competitions", [])
+        if not competitions:
+            continue
 
-        competition = event.get(
-            "competitions", [{}]
-        )[0]
+        competition = competitions[0]
+        competitors = competition.get("competitors", [])
 
-        competitors = competition.get(
-            "competitors", []
-        )
+        home = {}
+        away = {}
 
-        home = next(
-            (team for team in competitors
-             if team.get("homeAway") == "home"),
-            {}
-        )
+        for team in competitors:
+            team_info = team.get("team", {})
+            details = {
+                "name": team_info.get("displayName", "Équipe inconnue"),
+                "score": team.get("score", "-"),
+                "winner": team.get("winner", False)
+            }
 
-        away = next(
-            (team for team in competitors
-             if team.get("homeAway") == "away"),
-            {}
-        )
-
-        status = event.get(
-            "status", {}
-        ).get("type", {})
+            if team.get("homeAway") == "home":
+                home = details
+            else:
+                away = details
 
         games.append({
             "Date": event.get("date", ""),
-            "Domicile": home.get("team", {}).get(
-                "displayName", "Inconnu"
-            ),
-            "Extérieur": away.get("team", {}).get(
-                "displayName", "Inconnu"
-            ),
-            "Score domicile": home.get("score", "-"),
+            "Match": f"{away.get('name', 'Équipe extérieure')} vs {home.get('name', 'Équipe domicile')}",
+            "Équipe extérieure": away.get("name", ""),
             "Score extérieur": away.get("score", "-"),
-            "Statut": status.get(
-                "description", "Inconnu"
-            ),
+            "Équipe domicile": home.get("name", ""),
+            "Score domicile": home.get("score", "-"),
+            "Statut": competition.get("status", {}).get("type", {}).get("detail", "")
         })
 
-    return games
+    return pd.DataFrame(games)
 
 
-# --------------------------------
-# MENU
-# --------------------------------
+# --------------------------------------------------
+# ÉQUIPES NBA
+# --------------------------------------------------
 
-st.sidebar.title("🏀 NAVIGATION")
+@st.cache_data(ttl=3600)
+def get_nba_teams():
+    data = get_json(f"{BASE_URL}/teams")
+
+    teams = []
+
+    sports = data.get("sports", [])
+    for sport in sports:
+        for league in sport.get("leagues", []):
+            for team in league.get("teams", []):
+                info = team.get("team", team)
+
+                if info.get("id"):
+                    teams.append({
+                        "id": str(info["id"]),
+                        "name": info.get("displayName", "Équipe inconnue")
+                    })
+
+    return sorted(teams, key=lambda x: x["name"])
+
+
+# --------------------------------------------------
+# EFFECTIF D'UNE ÉQUIPE
+# --------------------------------------------------
+
+@st.cache_data(ttl=3600)
+def get_team_roster(team_id):
+    data = get_json(f"{BASE_URL}/teams/{team_id}/roster")
+
+    players = []
+
+    def extract_players(obj):
+        if isinstance(obj, dict):
+            if obj.get("id") and (
+                obj.get("fullName") or obj.get("displayName")
+            ):
+                players.append({
+                    "id": str(obj["id"]),
+                    "name": obj.get("fullName") or obj.get("displayName")
+                })
+
+            for value in obj.values():
+                extract_players(value)
+
+        elif isinstance(obj, list):
+            for item in obj:
+                extract_players(item)
+
+    extract_players(data)
+
+    # Évite les doublons
+    unique_players = {
+        player["id"]: player for player in players
+    }
+
+    return sorted(
+        unique_players.values(),
+        key=lambda x: x["name"]
+    )
+
+
+# --------------------------------------------------
+# STATISTIQUES DES JOUEURS
+# --------------------------------------------------
+
+@st.cache_data(ttl=1800)
+def get_player_gamelog(player_id):
+    url = f"{WEB_URL}/athletes/{player_id}/gamelog"
+    data = get_json(url)
+
+    labels = (
+        data.get("labels")
+        or data.get("names")
+        or []
+    )
+
+    events = data.get("events", [])
+
+    # Certaines réponses ESPN placent les événements
+    # dans des catégories ou des types de saison.
+    if not events:
+        def find_events(obj):
+            if isinstance(obj, dict):
+                if isinstance(obj.get("events"), list):
+                    return obj["events"]
+
+                for value in obj.values():
+                    result = find_events(value)
+                    if result:
+                        return result
+
+            elif isinstance(obj, list):
+                for item in obj:
+                    result = find_events(item)
+                    if result:
+                        return result
+
+            return []
+
+        events = find_events(data)
+
+    rows = []
+
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+
+        stats = event.get("stats", [])
+
+        # ESPN peut fournir les statistiques sous forme
+        # de liste de valeurs ou de dictionnaire.
+        if isinstance(stats, list):
+            values = dict(zip(labels, stats))
+        elif isinstance(stats, dict):
+            values = stats
+        else:
+            values = {}
+
+        def find_stat(*possible_names):
+            for name in possible_names:
+                if name in values:
+                    return number_value(values[name])
+
+            return None
+
+        opponent = (
+            event.get("opponent", {}).get("displayName")
+            if isinstance(event.get("opponent"), dict)
+            else event.get("opponent", "")
+        )
+
+        date = (
+            event.get("date")
+            or event.get("gameDate")
+            or ""
+        )
+
+        rows.append({
+            "Date": date,
+            "Adversaire": opponent,
+            "PTS": find_stat("PTS", "points"),
+            "REB": find_stat("REB", "rebounds"),
+            "AST": find_stat("AST", "assists"),
+            "MIN": find_stat("MIN", "minutes"),
+            "3PM": find_stat("3PM", "threePointFieldGoalsMade"),
+            "3PA": find_stat("3PA", "threePointFieldGoalsAttempted")
+        })
+
+    df = pd.DataFrame(rows)
+
+    if df.empty:
+        return df
+
+    df = df.drop_duplicates(subset=["Date"], keep="first")
+
+    return df
+
+
+# --------------------------------------------------
+# INTERFACE
+# --------------------------------------------------
+
+st.title("🏀 NBA PREDICT AI")
+st.caption("Plateforme d'analyse et de statistiques NBA")
+
+st.sidebar.title("Navigation")
 
 page = st.sidebar.radio(
     "Choisir une section",
     [
         "Accueil",
         "Matchs NBA",
-        "Analyse des joueurs",
-        "Pronostics IA",
-        "Value Bets",
-        "Performances IA"
+        "Équipes NBA",
+        "Analyse des joueurs"
     ]
 )
 
-# --------------------------------
-# PAGE ACCUEIL
-# --------------------------------
+
+# --------------------------------------------------
+# ACCUEIL
+# --------------------------------------------------
 
 if page == "Accueil":
 
-    st.header("Tableau de bord")
+    st.header("Bienvenue sur NBA PREDICT AI")
 
-    col1, col2, col3 = st.columns(3)
+    st.write(
+        "Analyse les matchs NBA, consulte les équipes "
+        "et étudie les performances individuelles des joueurs."
+    )
 
-    col1.metric("Ligue", "NBA")
-    col2.metric("Source de données", "ESPN")
-    col3.metric("Moteur IA", "En préparation")
+    st.info(
+        "Les statistiques et analyses sont fournies à titre "
+        "informatif. Elles ne garantissent aucun résultat."
+    )
 
-    st.divider()
+    games = get_nba_games()
 
-    st.subheader("Bienvenue sur NBA PREDICT AI")
+    col1, col2 = st.columns(2)
 
-    st.write("""
-    Notre plateforme va progressivement intégrer :
+    with col1:
+        st.metric("Matchs récupérés", len(games))
 
-    - Le calendrier NBA.
-    - Les scores en direct.
-    - Les statistiques des équipes.
-    - Les statistiques individuelles.
-    - Les prédictions et probabilités.
-    - La détection des value bets.
-    - Le suivi des performances.
-    """)
+    with col2:
+        st.metric("Équipes NBA disponibles", len(get_nba_teams()))
 
-# --------------------------------
-# PAGE MATCHS NBA
-# --------------------------------
+    st.subheader("Matchs NBA")
+
+    if not games.empty:
+        st.dataframe(
+            games,
+            use_container_width=True,
+            hide_index=True
+        )
+    else:
+        st.warning("Impossible de récupérer les matchs pour le moment.")
+
+
+# --------------------------------------------------
+# MATCHS NBA
+# --------------------------------------------------
 
 elif page == "Matchs NBA":
 
-    st.header("📅 Calendrier et résultats NBA")
+    st.header("📅 Matchs NBA")
 
-    selected_date = st.date_input(
-        "Choisir une date",
-        value=date.today()
-    )
-
-    if st.button("🔄 Actualiser les matchs"):
-
+    if st.button("Actualiser les matchs"):
         get_nba_games.clear()
 
-    try:
+    games = get_nba_games()
 
-        date_api = selected_date.strftime("%Y%m%d")
+    if not games.empty:
+        st.dataframe(
+            games,
+            use_container_width=True,
+            hide_index=True
+        )
+    else:
+        st.warning("Aucun match disponible pour le moment.")
 
-        with st.spinner("Récupération des données NBA..."):
 
-            games = get_nba_games(date_api)
+# --------------------------------------------------
+# ÉQUIPES NBA
+# --------------------------------------------------
 
-        if games:
+elif page == "Équipes NBA":
 
-            st.success(
-                f"{len(games)} match(s) trouvé(s)"
-            )
+    st.header("🏆 Équipes NBA")
 
-            df = pd.DataFrame(games)
+    teams = get_nba_teams()
+
+    if not teams:
+        st.error("Impossible de récupérer les équipes NBA.")
+    else:
+        team_names = [team["name"] for team in teams]
+
+        selected_name = st.selectbox(
+            "Sélectionner une équipe",
+            team_names
+        )
+
+        selected_team = next(
+            team for team in teams
+            if team["name"] == selected_name
+        )
+
+        st.subheader(selected_name)
+
+        roster = get_team_roster(selected_team["id"])
+
+        if roster:
+            roster_df = pd.DataFrame(roster)
+            roster_df.columns = ["ID joueur", "Nom du joueur"]
 
             st.dataframe(
-                df,
+                roster_df[["Nom du joueur"]],
                 use_container_width=True,
                 hide_index=True
             )
-
-            st.caption(
-                "Données fournies par ESPN. "
-                "Les scores peuvent avoir un léger retard."
-            )
-
         else:
+            st.warning("Effectif indisponible pour cette équipe.")
 
-            st.info(
-                "Aucun match trouvé pour cette date."
-            )
 
-    except requests.RequestException as error:
-
-        st.error(
-            "Impossible de récupérer les données NBA."
-        )
-
-        st.caption(str(error))
-
-    except (ValueError, KeyError, IndexError) as error:
-
-        st.error(
-            "Le format des données reçues est inattendu."
-        )
-
-        st.caption(str(error))
-
-# --------------------------------
+# --------------------------------------------------
 # ANALYSE DES JOUEURS
-# --------------------------------
+# --------------------------------------------------
 
 elif page == "Analyse des joueurs":
 
-    st.header("👤 Analyse des joueurs")
+    st.header("📊 Analyse des joueurs NBA")
 
-    joueur = st.text_input(
-        "Nom du joueur NBA",
-        placeholder="Exemple : LeBron James"
+    teams = get_nba_teams()
+
+    if not teams:
+        st.error("Impossible de récupérer les équipes NBA.")
+        st.stop()
+
+    team_names = [team["name"] for team in teams]
+
+    selected_team_name = st.selectbox(
+        "Choisir une équipe",
+        team_names
     )
 
-    if joueur:
+    selected_team = next(
+        team for team in teams
+        if team["name"] == selected_team_name
+    )
 
-        st.write("Joueur sélectionné :", joueur)
+    roster = get_team_roster(selected_team["id"])
 
-        st.info(
-            "Le module de statistiques individuelles "
-            "sera développé dans la prochaine étape."
+    if not roster:
+        st.warning("Aucun joueur disponible pour cette équipe.")
+        st.stop()
+
+    player_names = [player["name"] for player in roster]
+
+    selected_player_name = st.selectbox(
+        "Choisir un joueur",
+        player_names
+    )
+
+    selected_player = next(
+        player for player in roster
+        if player["name"] == selected_player_name
+    )
+
+    st.subheader(f"Statistiques de {selected_player_name}")
+
+    stats = get_player_gamelog(selected_player["id"])
+
+    if stats.empty:
+        st.warning(
+            "Les statistiques de ce joueur ne sont pas disponibles "
+            "ou le format de réponse ESPN n'a pas été reconnu."
+        )
+        st.stop()
+
+    # Conversion des colonnes numériques
+    numeric_columns = [
+        "PTS", "REB", "AST", "MIN", "3PM", "3PA"
+    ]
+
+    for column in numeric_columns:
+        stats[column] = pd.to_numeric(
+            stats[column],
+            errors="coerce"
         )
 
-# --------------------------------
-# PRONOSTICS IA
-# --------------------------------
+    # Pourcentage à 3 points calculé à partir
+    # des tirs réussis et tentés.
+    stats["3P%"] = (
+        stats["3PM"] / stats["3PA"] * 100
+    ).where(stats["3PA"] > 0)
 
-elif page == "Pronostics IA":
+    stats = stats.sort_values(
+        "Date",
+        ascending=False
+    ).reset_index(drop=True)
 
-    st.header("🎯 Pronostics IA")
+    last_5 = stats.head(5)
+    last_10 = stats.head(10)
 
-    st.info(
-        "Le moteur prédictif sera développé "
-        "après la collecte des statistiques historiques."
+    st.subheader("Moyennes sur les derniers matchs")
+
+    col1, col2, col3, col4 = st.columns(4)
+
+    with col1:
+        st.metric(
+            "Points — 5 matchs",
+            round(last_5["PTS"].mean(), 1)
+            if last_5["PTS"].notna().any() else "N/A"
+        )
+
+    with col2:
+        st.metric(
+            "Rebonds — 5 matchs",
+            round(last_5["REB"].mean(), 1)
+            if last_5["REB"].notna().any() else "N/A"
+        )
+
+    with col3:
+        st.metric(
+            "Passes — 5 matchs",
+            round(last_5["AST"].mean(), 1)
+            if last_5["AST"].notna().any() else "N/A"
+        )
+
+    with col4:
+        st.metric(
+            "Minutes — 5 matchs",
+            round(last_5["MIN"].mean(), 1)
+            if last_5["MIN"].notna().any() else "N/A"
+        )
+
+    st.subheader("Tirs à 3 points")
+
+    col1, col2, col3 = st.columns(3)
+
+    def three_point_percentage(frame):
+        made = frame["3PM"].sum(min_count=1)
+        attempted = frame["3PA"].sum(min_count=1)
+
+        if pd.isna(made) or pd.isna(attempted) or attempted == 0:
+            return None
+
+        return round(made / attempted * 100, 1)
+
+    with col1:
+        value = last_5["3PM"].mean()
+        st.metric(
+            "3 points réussis / match — 5 matchs",
+            round(value, 1) if pd.notna(value) else "N/A"
+        )
+
+    with col2:
+        value = last_5["3PA"].mean()
+        st.metric(
+            "3 points tentés / match — 5 matchs",
+            round(value, 1) if pd.notna(value) else "N/A"
+        )
+
+    with col3:
+        value = three_point_percentage(last_5)
+        st.metric(
+            "Réussite à 3 points — 5 matchs",
+            f"{value} %" if value is not None else "N/A"
+        )
+
+    col1, col2, col3 = st.columns(3)
+
+    with col1:
+        value = last_10["3PM"].mean()
+        st.metric(
+            "3 points réussis / match — 10 matchs",
+            round(value, 1) if pd.notna(value) else "N/A"
+        )
+
+    with col2:
+        value = last_10["3PA"].mean()
+        st.metric(
+            "3 points tentés / match — 10 matchs",
+            round(value, 1) if pd.notna(value) else "N/A"
+        )
+
+    with col3:
+        value = three_point_percentage(last_10)
+        st.metric(
+            "Réussite à 3 points — 10 matchs",
+            f"{value} %" if value is not None else "N/A"
+        )
+
+    st.subheader("Évolution des points")
+
+    points_data = stats.dropna(subset=["PTS"]).copy()
+
+    if not points_data.empty:
+        points_data = points_data.sort_values("Date")
+
+        fig = px.line(
+            points_data,
+            x="Date",
+            y="PTS",
+            markers=True,
+            title="Points marqués par match"
+        )
+
+        st.plotly_chart(
+            fig,
+            use_container_width=True
+        )
+
+    st.subheader("Évolution des tirs à 3 points")
+
+    three_point_data = stats.dropna(
+        subset=["3PM", "3PA"]
+    ).copy()
+
+    if not three_point_data.empty:
+        three_point_data = three_point_data.sort_values("Date")
+
+        fig = px.line(
+            three_point_data,
+            x="Date",
+            y=["3PM", "3PA"],
+            markers=True,
+            title="Tirs à 3 points réussis et tentés"
+        )
+
+        st.plotly_chart(
+            fig,
+            use_container_width=True
+        )
+    else:
+        st.info("Données de tirs à 3 points non disponibles.")
+
+    st.subheader("Historique des matchs")
+
+    st.dataframe(
+        stats,
+        use_container_width=True,
+        hide_index=True
     )
 
-# --------------------------------
-# VALUE BETS
-# --------------------------------
 
-elif page == "Value Bets":
-
-    st.header("📈 Détection des Value Bets")
-
-    st.info(
-        "Nous comparerons les probabilités calculées "
-        "par notre modèle aux cotes des bookmakers."
-    )
-
-# --------------------------------
-# PERFORMANCES
-# --------------------------------
-
-elif page == "Performances IA":
-
-    st.header("📊 Performances de notre IA")
-
-    st.info(
-        "Nous mesurerons la précision, "
-        "la calibration et le rendement simulé."
-    )
-
-# --------------------------------
-# FOOTER
-# --------------------------------
+# --------------------------------------------------
+# PIED DE PAGE
+# --------------------------------------------------
 
 st.divider()
 
 st.caption(
-    "NBA PREDICT AI | Version 0.2 | "
-    "Données NBA en cours d'intégration"
+    "NBA PREDICT AI — Outil d'analyse statistique. "
+    "Les données dépendent de leur disponibilité auprès d'ESPN."
 )
