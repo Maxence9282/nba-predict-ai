@@ -753,6 +753,173 @@ elif page == "Analyse des joueurs":
             f"{value} %" if value is not None else "N/A"
         )
 
+    # --------------------------------------------------
+    # ANALYSE AVANCEE DES PERFORMANCES
+    # --------------------------------------------------
+
+    st.divider()
+    st.header("🔎 Analyse avancée des performances")
+
+    tracked_stats = ["PTS", "REB", "AST", "3PM"]
+    stat_labels = {
+        "PTS": "Points",
+        "REB": "Rebonds",
+        "AST": "Passes décisives",
+        "3PM": "Paniers à 3 points réussis"
+    }
+
+    st.subheader("Moyennes sur 5, 10 et 20 matchs")
+
+    average_rows = []
+    for stat_name in tracked_stats:
+        values = stats[stat_name].dropna()
+        average_rows.append({
+            "Statistique": stat_labels[stat_name],
+            "5 matchs": round(values.head(5).mean(), 1) if len(values.head(5)) else "N/A",
+            "10 matchs": round(values.head(10).mean(), 1) if len(values.head(10)) else "N/A",
+            "20 matchs": round(values.head(20).mean(), 1) if len(values.head(20)) else "N/A",
+            "Matchs disponibles": len(values.head(20))
+        })
+
+    st.dataframe(
+        pd.DataFrame(average_rows),
+        use_container_width=True,
+        hide_index=True
+    )
+    st.caption(
+        "Les moyennes utilisent les matchs les plus récents disponibles pour chaque statistique."
+    )
+
+    st.subheader("Régularité des performances")
+    selected_regularity_stat = st.selectbox(
+        "Statistique à analyser pour la régularité",
+        tracked_stats,
+        format_func=lambda value: stat_labels[value],
+        key="regularity_stat"
+    )
+    regularity_values = stats[selected_regularity_stat].dropna().head(10)
+
+    if len(regularity_values) >= 2:
+        regularity_mean = regularity_values.mean()
+        regularity_std = regularity_values.std(ddof=0)
+        coefficient = (
+            regularity_std / regularity_mean * 100
+            if regularity_mean != 0 else None
+        )
+
+        if coefficient is None:
+            regularity_label = "Non déterminable"
+        elif coefficient < 15:
+            regularity_label = "Très régulière"
+        elif coefficient < 30:
+            regularity_label = "Régulière"
+        elif coefficient < 50:
+            regularity_label = "Variable"
+        else:
+            regularity_label = "Très variable"
+
+        reg_col1, reg_col2, reg_col3 = st.columns(3)
+        reg_col1.metric("Moyenne (10 derniers matchs)", round(regularity_mean, 1))
+        reg_col2.metric("Écart-type", round(regularity_std, 1))
+        reg_col3.metric(
+            "Coefficient de variation",
+            f"{coefficient:.1f} %" if coefficient is not None else "N/A"
+        )
+        st.info(f"Régularité observée : **{regularity_label}**")
+        st.caption(
+            "Repères descriptifs : ils mesurent la dispersion des résultats récents "
+            "et ne constituent pas une prédiction."
+        )
+    else:
+        st.info("Pas assez de matchs disponibles pour mesurer la régularité.")
+
+    st.subheader("Tendance récente")
+    selected_trend_stat = st.selectbox(
+        "Statistique à analyser pour la tendance",
+        tracked_stats,
+        format_func=lambda value: stat_labels[value],
+        key="trend_stat"
+    )
+    trend_values = stats[selected_trend_stat].dropna().head(10)
+
+    if len(trend_values) >= 10:
+        recent_mean = trend_values.head(5).mean()
+        previous_mean = trend_values.iloc[5:10].mean()
+        difference = recent_mean - previous_mean
+
+        if difference > 0.5:
+            trend_label = "En hausse"
+        elif difference < -0.5:
+            trend_label = "En baisse"
+        else:
+            trend_label = "Stable"
+
+        trend_col1, trend_col2, trend_col3 = st.columns(3)
+        trend_col1.metric("5 matchs les plus récents", round(recent_mean, 1))
+        trend_col2.metric("5 matchs précédents", round(previous_mean, 1))
+        trend_col3.metric(
+            "Écart par match",
+            f"{difference:+.1f}",
+            delta=f"{difference:+.1f}"
+        )
+        st.write(f"**Tendance observée : {trend_label}**")
+    else:
+        st.info("Il faut au moins 10 matchs avec cette statistique pour calculer la tendance.")
+
+    st.subheader("Fréquence de dépassement d'un seuil")
+    threshold_stat = st.selectbox(
+        "Statistique",
+        tracked_stats,
+        format_func=lambda value: stat_labels[value],
+        key="threshold_stat"
+    )
+    default_thresholds = {"PTS": 20.0, "REB": 8.0, "AST": 5.0, "3PM": 2.0}
+    threshold = st.number_input(
+        f"Seuil de {stat_labels[threshold_stat].lower()}",
+        min_value=0.0,
+        value=default_thresholds[threshold_stat],
+        step=1.0,
+        key=f"threshold_{threshold_stat}"
+    )
+    threshold_values = stats[threshold_stat].dropna().head(20)
+
+    if len(threshold_values):
+        exceeded = int((threshold_values > threshold).sum())
+        total = len(threshold_values)
+        rate = exceeded / total * 100
+        threshold_col1, threshold_col2, threshold_col3 = st.columns(3)
+        threshold_col1.metric("Matchs au-dessus du seuil", f"{exceeded}/{total}")
+        threshold_col2.metric("Fréquence", f"{rate:.1f} %")
+        threshold_col3.metric("Seuil choisi", threshold)
+        st.caption(
+            "Le calcul compte les matchs strictement au-dessus du seuil (et non ceux égaux au seuil)."
+        )
+    else:
+        st.info("Aucune donnée disponible pour cette statistique.")
+
+    st.subheader("Graphique des 20 derniers matchs")
+    chart_stat = st.selectbox(
+        "Statistique à afficher",
+        tracked_stats,
+        format_func=lambda value: stat_labels[value],
+        key="advanced_chart_stat"
+    )
+    chart_data = stats.dropna(subset=[chart_stat]).head(20).copy()
+    if not chart_data.empty:
+        chart_data = chart_data.iloc[::-1].copy()
+        chart_data["Match"] = range(1, len(chart_data) + 1)
+        chart_data["Date affichée"] = chart_data["Date"].astype(str)
+        fig_advanced = px.bar(
+            chart_data,
+            x="Match",
+            y=chart_stat,
+            hover_data=["Date affichée", "Adversaire"],
+            title=f"{stat_labels[chart_stat]} par match (20 derniers matchs)"
+        )
+        st.plotly_chart(fig_advanced, use_container_width=True)
+    else:
+        st.info("Aucune donnée disponible pour construire ce graphique.")
+
     st.subheader("Évolution des points")
 
     points_data = stats.dropna(subset=["PTS"]).copy()
