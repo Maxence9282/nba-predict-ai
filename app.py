@@ -3,6 +3,7 @@ import streamlit as st
 import pandas as pd
 import requests
 import plotly.express as px
+from datetime import date
 
 # --------------------------------------------------
 # CONFIGURATION
@@ -53,13 +54,22 @@ def number_value(value):
 # --------------------------------------------------
 
 @st.cache_data(ttl=300)
-def get_nba_games():
-    data = get_json(f"{BASE_URL}/scoreboard")
+def get_nba_games(game_date=None):
+
+    if game_date is None:
+        game_date = date.today()
+
+    date_string = game_date.strftime("%Y%m%d")
+
+    data = get_json(
+        f"{BASE_URL}/scoreboard?dates={date_string}"
+    )
 
     games = []
 
     for event in data.get("events", []):
         competitions = event.get("competitions", [])
+
         if not competitions:
             continue
 
@@ -71,8 +81,12 @@ def get_nba_games():
 
         for team in competitors:
             team_info = team.get("team", {})
+
             details = {
-                "name": team_info.get("displayName", "Équipe inconnue"),
+                "name": team_info.get(
+                    "displayName",
+                    "Équipe inconnue"
+                ),
                 "score": team.get("score", "-"),
                 "winner": team.get("winner", False)
             }
@@ -84,12 +98,17 @@ def get_nba_games():
 
         games.append({
             "Date": event.get("date", ""),
-            "Match": f"{away.get('name', 'Équipe extérieure')} vs {home.get('name', 'Équipe domicile')}",
+            "Match": (
+                f"{away.get('name', 'Équipe extérieure')} "
+                f"vs {home.get('name', 'Équipe domicile')}"
+            ),
             "Équipe extérieure": away.get("name", ""),
             "Score extérieur": away.get("score", "-"),
             "Équipe domicile": home.get("name", ""),
             "Score domicile": home.get("score", "-"),
-            "Statut": competition.get("status", {}).get("type", {}).get("detail", "")
+            "Statut": competition.get(
+                "status", {}
+            ).get("type", {}).get("detail", "")
         })
 
     return pd.DataFrame(games)
@@ -325,19 +344,36 @@ elif page == "Matchs NBA":
 
     st.header("📅 Matchs NBA")
 
+    st.write("Choisis la date des matchs à consulter.")
+
+    selected_date = st.date_input(
+        "Date des matchs NBA",
+        value=date.today(),
+        format="DD/MM/YYYY"
+    )
+
     if st.button("Actualiser les matchs"):
         get_nba_games.clear()
 
-    games = get_nba_games()
+    games = get_nba_games(selected_date)
 
     if not games.empty:
+        st.success(
+            f"{len(games)} match(s) trouvé(s) "
+            f"pour le {selected_date.strftime('%d/%m/%Y')}."
+        )
+
         st.dataframe(
             games,
             use_container_width=True,
             hide_index=True
         )
+
     else:
-        st.warning("Aucun match disponible pour le moment.")
+        st.info(
+            "Aucun match trouvé pour cette date. "
+            "Essaie une autre journée."
+        )
 
 
 # --------------------------------------------------
