@@ -120,6 +120,40 @@ def get_nba_games(game_date=None):
 
 
 # --------------------------------------------------
+# EQUIPES NBA
+# --------------------------------------------------
+
+@st.cache_data(ttl=3600)
+def get_nba_teams():
+
+    data = get_json(f"{BASE_URL}/teams")
+
+    teams = []
+
+    sports = data.get("sports", [])
+
+    for sport in sports:
+        for league in sport.get("leagues", []):
+            for team in league.get("teams", []):
+
+                info = team.get("team", team)
+
+                if info.get("id"):
+                    teams.append({
+                        "id": str(info["id"]),
+                        "name": info.get(
+                            "displayName",
+                            "Équipe inconnue"
+                        )
+                    })
+
+    return sorted(
+        teams,
+        key=lambda x: x["name"]
+    )
+
+
+# --------------------------------------------------
 # CLASSEMENT NBA - 30 EQUIPES
 # --------------------------------------------------
 
