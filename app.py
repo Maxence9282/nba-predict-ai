@@ -451,9 +451,13 @@ def get_team_next_game(team_id):
     return upcoming[0]
 
 
-@st.cache_data(ttl=21600)
+@st.cache_data(ttl=21600, show_spinner=False)
 def get_nba_defensive_team_stats():
-    """Récupère les statistiques adverses par équipe depuis NBA Stats."""
+    """Récupère les statistiques adverses par équipe depuis NBA Stats.
+
+    Les paramètres complets et les en-têtes NBA Stats sont importants :
+    l'API peut refuser une requête si certains paramètres attendus manquent.
+    """
     current_year = date.today().year
     season_start = current_year if date.today().month >= 10 else current_year - 1
     season = f"{season_start}-{str(season_start + 1)[-2:]}"
@@ -477,34 +481,69 @@ def get_nba_defensive_team_stats():
         "PaceAdjust": "N",
         "PerMode": "PerGame",
         "Period": "0",
+        "PlayerExperience": "",
+        "PlayerPosition": "",
         "PlusMinus": "N",
         "Rank": "N",
         "Season": season,
         "SeasonSegment": "",
         "SeasonType": "Regular Season",
         "ShotClockRange": "",
+        "StarterBench": "",
+        "TeamID": "0",
+        "TwoWay": "",
         "VsConference": "",
         "VsDivision": ""
     }
     headers = {
         "Host": "stats.nba.com",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
         "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate, br",
+        "Connection": "keep-alive",
         "Referer": "https://www.nba.com/",
-        "Origin": "https://www.nba.com"
+        "Origin": "https://www.nba.com",
+        "x-nba-stats-origin": "stats",
+        "x-nba-stats-token": "true"
     }
 
     try:
-        response = requests.get(url, params=params, headers=headers, timeout=20)
+        response = requests.get(
+            url,
+            params=params,
+            headers=headers,
+            timeout=(10, 30)
+        )
         response.raise_for_status()
         payload = response.json()
+
+        # L'API peut renvoyer un message d'erreur dans un JSON HTTP 200.
         result_sets = payload.get("resultSets", [])
+        if isinstance(result_sets, dict):
+            result_sets = [result_sets]
         if not result_sets:
             return pd.DataFrame()
+
         result = result_sets[0]
-        frame = pd.DataFrame(result.get("rowSet", []), columns=result.get("headers", []))
+        columns = result.get("headers", [])
+        rows = result.get("rowSet", [])
+        if not columns or not rows:
+            return pd.DataFrame()
+
+        frame = pd.DataFrame(rows, columns=columns)
+
+        # Vérifie que l'endpoint a bien renvoyé les données d'opposition.
+        if "TEAM_NAME" not in frame.columns:
+            return pd.DataFrame()
+
         return frame
-    except Exception:
+
+    except (requests.RequestException, ValueError, KeyError, TypeError):
         return pd.DataFrame()
 
 
@@ -789,6 +828,12 @@ elif page == "Prédictions NBA":
         "Estimations statistiques des performances du prochain match, "
         "avec identification automatique de l'adversaire."
     )
+
+    refresh_col, _ = st.columns([1, 3])
+    with refresh_col:
+        if st.button("🔄 Actualiser les données défensives", key="refresh_defensive_data"):
+            get_nba_defensive_team_stats.clear()
+            st.rerun()
 
     teams = get_nba_teams()
     if not teams:
