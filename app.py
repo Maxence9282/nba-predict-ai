@@ -5,7 +5,8 @@ import requests
 import re
 import unicodedata
 import plotly.express as px
-from datetime import date
+from datetime import date, timedelta
+import math
 from concurrent.futures import ThreadPoolExecutor
 
 # --------------------------------------------------
@@ -1073,6 +1074,221 @@ def teammate_minutes_signal(boxscores, player_id, teammate_id):
             "with_mean":with_mean,"without_mean":without_mean,"factor":factor}
 
 
+
+# --------------------------------------------------
+# DEFENSE RECENTE - SOURCE ESPN (SANS NBA STATS)
+# --------------------------------------------------
+
+DEFENSE_METRICS = {
+    "Points encaissés": "points",
+    "Points dans la raquette encaissés": "paint",
+    "Rebonds concédés": "rebounds",
+    "Passes concédées": "assists",
+    "3 points encaissés": "three_made",
+    "Tirs à 3 points tentés par l'adversaire": "three_attempted",
+    "Réussite adverse à 3 points": "three_pct"
+}
+
+
+def fetch_defense_json(url):
+    # Requêtes en lecture seule et délais courts pour éviter de bloquer Streamlit.
+    try:
+        response = requests.get(url, headers=HEADERS, timeout=(3, 7))
+        response.raise_for_status()
+        data = response.json()
+        return data if isinstance(data, dict) else {}
+    except (requests.RequestException, ValueError):
+        return {}
+
+
+def defense_number(value):
+    if isinstance(value, dict):
+        value = value.get("value", value.get("displayValue"))
+    n = number_value(value)
+    return float(n) if n is not None and math.isfinite(n) and n >= 0 else None
+
+
+def collect_completed_nba_games(events, allowed_team_ids):
+    """Matchs NBA terminés, identifiés par évènement et par équipe."""
+    games = {}
+    now = pd.Timestamp.now(tz="UTC")
+    allowed = {str(x) for x in allowed_team_ids}
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        event_id = str(event.get("id") or "")
+        when = pd.to_datetime(event.get("date"), utc=True, errors="coerce")
+        if not event_id.isdigit() or pd.isna(when) or when >= now:
+            continue
+        season_type = (event.get("season") or {}).get("type")
+        if season_type is not None and str(season_type) not in {"2", "3"}:
+            continue
+        competitions = event.get("competitions") or []
+        if not competitions:
+            continue
+        comp = competitions[0]
+        status = (comp.get("status") or event.get("status") or {}).get("type", {})
+        if status.get("completed") is not True:
+            continue
+        if status.get("name") in {"STATUS_CANCELED", "STATUS_POSTPONED", "STATUS_FORFEIT"}:
+            continue
+        scores = {}
+        for competitor in comp.get("competitors", []):
+            team_id = str(competitor.get("team", {}).get("id") or "")
+            if team_id in allowed:
+                scores[team_id] = defense_number(competitor.get("score"))
+        if len(scores) != 2 or any(v is None or v <= 0 for v in scores.values()):
+            continue
+        games[event_id] = {"id":event_id, "date":when, "scores":scores}
+    return sorted(games.values(), key=lambda g:g["date"], reverse=True)
+
+
+def parse_team_offensive_totals(summary):
+    """Les totaux offensifs d'une équipe sont les chiffres concédés par l'autre."""
+    result = {}
+    if not isinstance(summary, dict):
+        return result
+    for block in (summary.get("boxscore") or {}).get("teams", []):
+        team_id = str(block.get("team", {}).get("id") or "")
+        if not team_id:
+            continue
+        values = {}
+        for stat in block.get("statistics", []):
+            if not isinstance(stat, dict):
+                continue
+            raw = stat.get("displayValue")
+            if raw is None or raw == "":
+                raw = stat.get("value")
+            for key in ("name", "label", "displayName", "abbreviation"):
+                name = stat.get(key)
+                if name:
+                    values[normalize_team_name(name)] = raw
+
+        def pick(*aliases):
+            for alias in aliases:
+                n = defense_number(values.get(normalize_team_name(alias)))
+                if n is not None:
+                    return n
+            return None
+
+        made = pick("threePointFieldGoalsMade","threePointersMade","3PM")
+        attempted = pick("threePointFieldGoalsAttempted","threePointersAttempted","3PA")
+        for key in ("threePointFieldGoalsMade-threePointFieldGoalsAttempted",
+                    "threePointFieldGoals","3PT","3PT FG","3P"):
+            raw = values.get(normalize_team_name(key))
+            if isinstance(raw, str):
+                pair = re.fullmatch(r"\s*(\d+)\s*[-–/]\s*(\d+)\s*", raw)
+                if pair:
+                    m,a = map(int,pair.groups())
+                    if 0 <= m <= a:
+                        if made is None: made = float(m)
+                        if attempted is None: attempted = float(a)
+                    break
+        if made is not None and attempted is not None and made>attempted:
+            made,attempted=None,None
+        result[team_id] = {
+            "paint":pick("pointsInPaint","paintPoints","Points in Paint","PTS in Paint"),
+            "rebounds":pick("totalRebounds","rebounds","REB","Total Rebounds"),
+            "assists":pick("assists","AST"),
+            "three_made":made,
+            "three_attempted":attempted
+        }
+    return result
+
+
+def defense_rows_for_game(game, summary):
+    teams=list(game["scores"])
+    totals=parse_team_offensive_totals(summary)
+    rows=[]
+    for own,other in ((teams[0],teams[1]),(teams[1],teams[0])):
+        stats=totals.get(other,{})
+        rows.append({
+            "event_id":game["id"],"team_id":own,"date":game["date"],
+            "points":game["scores"][other],
+            "paint":stats.get("paint"),"rebounds":stats.get("rebounds"),
+            "assists":stats.get("assists"),"three_made":stats.get("three_made"),
+            "three_attempted":stats.get("three_attempted")
+        })
+    return rows
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_espn_defense_sample(allowed_team_ids):
+    """Fenêtre récente de 10 jours, au maximum 80 rencontres, cache partagé entre joueurs."""
+    today=pd.Timestamp.now(tz="America/New_York").date()
+    start=today-timedelta(days=9)
+    url=f"{BASE_URL}/scoreboard?dates={start:%Y%m%d}-{today:%Y%m%d}&limit=200"
+    data=fetch_defense_json(url)
+    events=data.get("events") or []
+    # Certaines réponses du calendrier par intervalle peuvent être vides.
+    if not events:
+        days=[start+timedelta(days=i) for i in range(10)]
+        def day_events(day):
+            return fetch_defense_json(f"{BASE_URL}/scoreboard?dates={day:%Y%m%d}&limit=100").get("events") or []
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            events=[event for batch in executor.map(day_events,days) for event in batch]
+    games=collect_completed_nba_games(events,allowed_team_ids)
+    games=[g for g in games if start <= g["date"].tz_convert("America/New_York").date() <= today] if games else []
+    selected=games[:80]
+    def fetch(game):
+        summary=fetch_defense_json(f"{BASE_URL}/summary?event={game['id']}")
+        return defense_rows_for_game(game,summary)
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        rows=[row for batch in executor.map(fetch,selected) for row in batch]
+    frame=pd.DataFrame(rows)
+    return frame, {"start":start,"end":today,"games":len(selected),"eligible":len(games)}
+
+
+def summarize_defense_sample(frame, team_id):
+    """Moyennes par équipe-match, comparaison dans le même échantillon NBA."""
+    if frame.empty or "team_id" not in frame:
+        return [], {}, {}
+    frame=frame.copy()
+    for col in ("points","paint","rebounds","assists","three_made","three_attempted"):
+        if col in frame:
+            frame[col]=pd.to_numeric(frame[col],errors="coerce")
+    own=frame.loc[frame["team_id"].astype(str)==str(team_id)].copy()
+    table=[]; profile={}; league={}
+    def metric_values(part, metric):
+        if metric=="three_pct":
+            if not {"three_made","three_attempted"}.issubset(part.columns):
+                return None,0,0
+            valid=part.loc[part["three_made"].notna() & part["three_attempted"].notna() &
+                           part["three_attempted"].gt(0) &
+                           part["three_made"].le(part["three_attempted"])]
+            if valid.empty:
+                return None,0,0
+            value=100*valid["three_made"].sum()/valid["three_attempted"].sum()
+        else:
+            if metric not in part:
+                return None,0,0
+            valid=part.loc[part[metric].notna()]
+            if valid.empty:
+                return None,0,0
+            value=valid[metric].mean()
+        return float(value),len(valid),valid["team_id"].nunique()
+
+    for label,metric in DEFENSE_METRICS.items():
+        av,n,_=metric_values(own,metric)
+        ref,m,team_count=metric_values(frame,metric)
+        if av is None and ref is None:
+            continue
+        adequate=av is not None and ref is not None and ref>0 and n>=3 and m>=20 and team_count>=15
+        difference=(av/ref-1)*100 if av is not None and ref is not None and ref>0 else None
+        table.append({
+            "Indicateur":label+(" (%)" if metric=="three_pct" else ""),
+            "Adversaire":round(av,2) if av is not None else None,
+            "Moyenne NBA (échantillon)":round(ref,2) if ref is not None else None,
+            "Écart relatif":f"{difference:+.1f} %" if difference is not None else "N/D",
+            "Matchs adversaire":n,"Observations NBA":m,"Équipes NBA":team_count,
+            "Calcul": "Exploitable" if adequate else "Échantillon insuffisant"
+        })
+        if adequate:
+            profile[label]=av
+            league[label]=ref
+    return table,profile,league
+
+
 # --------------------------------------------------
 # INTERFACE
 # --------------------------------------------------
@@ -1283,7 +1499,7 @@ elif page == "Prédictions NBA":
     refresh_col, _ = st.columns([1, 3])
     with refresh_col:
         if st.button("🔄 Actualiser les données défensives", key="refresh_defensive_data"):
-            get_nba_defensive_team_stats.clear()
+            get_espn_defense_sample.clear()
             st.rerun()
 
     teams = get_nba_teams()
@@ -1555,27 +1771,38 @@ elif page == "Prédictions NBA":
     defense_profile = None
     league_averages = None
     if opponent_name:
-        defense_profile, league_averages = get_team_defensive_profile(opponent_name)
-        if defense_profile:
-            st.subheader(f"🛡️ Profil défensif de {opponent_name}")
-            defense_rows = []
-            for metric, value in defense_profile.items():
-                average = league_averages.get(metric)
-                difference = ((value / average) - 1) * 100 if average else None
-                defense_rows.append({
-                    "Indicateur": metric,
-                    "Adversaire": round(value, 2),
-                    "Moyenne NBA": round(average, 2) if average is not None else "N/D",
-                    "Écart à la moyenne": f"{difference:+.1f} %" if difference is not None else "N/D"
-                })
-            st.dataframe(pd.DataFrame(defense_rows), use_container_width=True, hide_index=True)
-        else:
-            st.warning(
-                "Le calendrier a identifié l'adversaire, mais les statistiques défensives "
-                "NBA Stats ne sont pas accessibles actuellement. Aucun ajustement "
-                "défensif ne sera appliqué ; l'historique des confrontations "
-                "peut néanmoins être utilisé séparément."
+        st.subheader(f"🛡️ Profil défensif récent de {opponent_name}")
+        opponent_id = str(next_game.get("opponent_id") or "")
+        if opponent_id:
+            with st.spinner("Calcul des statistiques défensives ESPN (le premier chargement peut prendre un moment)..."):
+                defense_sample, defense_info = get_espn_defense_sample(
+                    tuple(sorted(str(team["id"]) for team in teams))
+                )
+            defense_rows, defense_profile, league_averages = summarize_defense_sample(
+                defense_sample, opponent_id
             )
+            st.caption(
+                "Source : ESPN, feuilles de match terminées. "
+                f"Fenêtre du {defense_info['start'].strftime('%d/%m/%Y')} "
+                f"au {defense_info['end'].strftime('%d/%m/%Y')} (heure NBA). "
+                f"{defense_info['games']} rencontre(s) retenue(s) sur {defense_info['eligible']} identifiée(s), "
+                "comparaison à l'échantillon de ligue sur la même période, pas à la saison complète. "
+                "Cache : 1 heure."
+            )
+            if defense_rows:
+                st.dataframe(pd.DataFrame(defense_rows), use_container_width=True, hide_index=True)
+                st.caption(
+                    "Points tirés des scores finaux ; autres chiffres tirés des totaux offensifs des adversaires. "
+                    "Le pourcentage à 3 points est pondéré par le nombre de tentatives. "
+                    "Données manquantes exclues. Ajustement uniquement à partir de 3 matchs de l'adversaire, "
+                    "20 observations équipe-match et 15 équipes de comparaison par indicateur."
+                )
+                if not defense_profile:
+                    st.warning("Échantillon trop incomplet pour ajuster les projections défensives.")
+            else:
+                st.warning("Aucun résultat défensif exploitable pour le moment. Les autres projections restent disponibles.")
+        else:
+            st.warning("Identifiant ESPN de l'adversaire absent : aucun ajustement défensif.")
 
     st.subheader("⏱️ Impact potentiel des absences sur les minutes")
     recent_minutes = player_stats["MIN"].dropna()
@@ -1680,8 +1907,8 @@ elif page == "Prédictions NBA":
         st.dataframe(pd.DataFrame(prediction_rows), use_container_width=True, hide_index=True)
         st.info(
             "Méthode : moyenne pondérée des 5, 10 et 20 derniers matchs "
-            "(50 %, 30 % et 20 %). L'ajustement défensif est volontairement limité "
-            "à ±10 %. Le signal des confrontations applique ensuite 20 % de "
+            "(50 %, 30 % et 20 %). L'ajustement défensif utilise les matchs ESPN récents "
+            "et reste volontairement limité à ±10 %. Le signal des confrontations applique ensuite 20 % de "
             "l'écart relatif entre leur moyenne et la projection de base, "
             "limité à ±5 %, uniquement avec au moins 3 valeurs renseignées. "
             "Le lieu applique ensuite 25 % de l'écart relatif de la moyenne du lieu "
