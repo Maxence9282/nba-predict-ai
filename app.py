@@ -286,8 +286,12 @@ def get_team_roster(team_id):
 def get_player_gamelog(player_id, include_opponent_details=False):
     url = f"{WEB_URL}/athletes/{player_id}/gamelog"
     data = get_json(url)
+    return parse_player_gamelog(data, include_opponent_details)
 
-    if not data:
+
+def parse_player_gamelog(data, include_opponent_details=False):
+    """Parseur partagé par la fiche individuelle et les lots du tableau du jour."""
+    if not isinstance(data,dict) or not data:
         return pd.DataFrame()
 
     # ESPN utilise généralement "names" pour les statistiques.
@@ -1634,6 +1638,808 @@ def tracking_metrics(evaluation):
     return pd.DataFrame(summary),pd.DataFrame(factors)
 
 
+def estimate_next_game(frame, stat):
+    values = frame[stat].dropna().head(20)
+    if values.empty:
+        return None, 0, None
+
+    weighted_total = 0.0
+    weight_total = 0.0
+    for window, weight in [(5, 0.50), (10, 0.30), (20, 0.20)]:
+        window_values = values.head(window)
+        if not window_values.empty:
+            weighted_total += float(window_values.mean()) * weight
+            weight_total += weight
+
+    estimate = weighted_total / weight_total if weight_total else None
+    recent = values.head(10)
+    sample_size = len(recent)
+    mean_value = float(recent.mean()) if sample_size else 0.0
+    std_value = float(recent.std(ddof=0)) if sample_size else 0.0
+    coefficient = std_value / mean_value if sample_size >= 2 and mean_value > 0 else None
+
+    sample_score = min(sample_size / 10, 1.0) * 60
+    stability_score = (
+        40 * max(0.0, 1.0 - min(coefficient, 1.0))
+        if coefficient is not None else 20.0
+    )
+    return estimate, round(sample_score + stability_score), coefficient
+
+def build_prediction_rows(player_stats, prediction_stats, prediction_labels,
+                          defense_profile, league_averages, confrontations, venue_splits,
+                          next_venue, scenario_factor=None):
+    """Moteur unique utilisé par les deux écrans ; méthode et arrondis inchangés."""
+    prediction_rows = []
+    for stat in prediction_stats:
+        base_estimate, stability, coefficient = estimate_next_game(player_stats, stat)
+        if base_estimate is None:
+            continue
+        adjusted_estimate, defense_note = adjust_projection_for_defense(
+            base_estimate, stat, defense_profile, league_averages
+        )
+        h2h_estimate, h2h_note = adjust_projection_for_head_to_head(
+            base_estimate, adjusted_estimate, confrontations, stat
+        )
+        final_estimate, venue_note = adjust_projection_for_venue(
+            h2h_estimate, venue_splits, stat, next_venue
+        )
+        prediction_rows.append({
+            "Statistique": prediction_labels[stat],
+            "Projection de base": round(base_estimate, 1),
+            "Après défense": round(adjusted_estimate, 1),
+            "Après confrontations": round(h2h_estimate, 1),
+            "Projection ajustée": round(final_estimate, 1),
+            "Indice de stabilité /100": stability,
+            "Impact défensif": defense_note,
+            "Impact confrontations": h2h_note,
+            "Impact domicile / extérieur": venue_note
+        })
+        if scenario_factor is not None:
+            prediction_rows[-1]["Scénario si coéquipier absent"] = round(final_estimate*scenario_factor,1)
+
+    return prediction_rows
+
+
+
+# --------------------------------------------------
+# TABLEAU DE BORD DES PREDICTIONS DU JOUR
+# --------------------------------------------------
+
+DAILY_LABELS = {
+    "PTS":"Points","REB":"Rebonds","AST":"Passes décisives","3PM":"Tirs à 3 points réussis"
+}
+DAILY_BATCH_SIZE = 32
+
+
+def parse_daily_games(payload, allowed_team_ids, now=None):
+    now=now if now is not None else pd.Timestamp.now(tz="UTC")
+    allowed={str(x) for x in allowed_team_ids}
+    matchups={}
+    for event in payload.get("events",[]) if isinstance(payload,dict) else []:
+        if not isinstance(event,dict):
+            continue
+        eid=str(event.get("id") or "")
+        when=tracking_timestamp(event.get("date"))
+        if not eid.isdigit() or when is None or when<=now:
+            continue
+        for competition in event.get("competitions") or []:
+            status=(competition.get("status") or event.get("status") or {}).get("type") or {}
+            if status.get("completed") is True or not (
+                status.get("state")=="pre" or status.get("name")=="STATUS_SCHEDULED"
+            ) or status.get("name") in {"STATUS_POSTPONED","STATUS_CANCELED","STATUS_DELAYED","STATUS_SUSPENDED"}:
+                continue
+            sides={}
+            for c in competition.get("competitors",[]):
+                team=c.get("team") or {}
+                tid=str(team.get("id") or "")
+                location=normalize_venue(c.get("homeAway"))
+                if tid not in allowed or location not in ("home","away"):
+                    continue
+                sides[location]={"id":tid,"name":team.get("displayName") or team.get("name") or tid,
+                                 "abbreviation":team.get("abbreviation",""),
+                                 "aliases":tuple(str(team[k]) for k in ("displayName","shortDisplayName","name","abbreviation") if team.get(k))}
+            if set(sides)=={"home","away"} and sides["home"]["id"]!=sides["away"]["id"]:
+                matchups[eid]={"event_id":eid,"date":when,"home":sides["home"],"away":sides["away"],
+                               "neutral":is_neutral_site(event,competition)}
+    return sorted(matchups.values(),key=lambda g:(g["date"],g["event_id"]))
+
+
+@st.cache_data(ttl=300,show_spinner=False)
+def get_daily_games(game_date,allowed_team_ids):
+    payload=fetch_defense_json(f"{BASE_URL}/scoreboard?dates={game_date:%Y%m%d}&limit=100")
+    return parse_daily_games(payload,allowed_team_ids),isinstance(payload.get("events"),list)
+
+
+def daily_match_label(game):
+    return f"{game['away']['name']} – {game['home']['name']} · {game['date'].tz_convert('Europe/Paris').strftime('%d/%m %H:%M')}"
+
+
+def parse_daily_roster(payload):
+    """Ne collecte que les athlètes du roster, et non les entraîneurs ou adversaires."""
+    players={}
+    if not isinstance(payload,dict):
+        return []
+    def walk(item):
+        if isinstance(item,list):
+            for value in item:
+                walk(value)
+            return
+        if not isinstance(item,dict):
+            return
+        athlete=item.get("athlete")
+        if isinstance(athlete,dict):
+            walk(athlete)
+        pid=str(item.get("id") or "")
+        name=item.get("fullName") or item.get("displayName")
+        if pid.isdigit() and isinstance(name,str) and not any(k in item for k in ("items","athletes","players")):
+            players[pid]={"id":pid,"name":name}
+        for key in ("athletes","items","players"):
+            if key in item:
+                walk(item[key])
+    walk(payload.get("athletes") or [])
+    if not players:
+        team=payload.get("team") or {}
+        if isinstance(team,dict):
+            walk(team.get("athletes") or team.get("roster") or [])
+        walk(payload.get("roster") or [])
+    return sorted(players.values(),key=lambda p:p["name"].casefold())
+
+
+@st.cache_data(ttl=1800,show_spinner=False)
+def get_daily_rosters(team_ids):
+    def fetch(tid):
+        return tid,parse_daily_roster(fetch_defense_json(f"{BASE_URL}/teams/{tid}/roster"))
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        return dict(executor.map(fetch,team_ids))
+
+
+def make_daily_candidates(games,rosters):
+    candidates=[]
+    for game in games:
+        for location,other_location in (("away","home"),("home","away")):
+            team=game[location]
+            opponent=game[other_location]
+            next_game={"event_id":game["event_id"],"date":game["date"],"opponent":opponent["name"],
+                       "opponent_id":opponent["id"],"opponent_abbreviation":opponent["abbreviation"],
+                       "opponent_aliases":opponent["aliases"],
+                       "home_away":"neutral" if game["neutral"] else location}
+            for player in rosters.get(team["id"],[]):
+                candidates.append({"team":team,"player":player,"game":next_game})
+    # Un même joueur ne peut être présent qu'une fois pour une rencontre.
+    counts={}
+    for candidate in candidates:
+        key=(candidate["game"]["event_id"],candidate["player"]["id"])
+        counts[key]=counts.get(key,0)+1
+    return [candidate for candidate in candidates if counts[(candidate["game"]["event_id"],candidate["player"]["id"])]==1]
+
+
+@st.cache_data(ttl=1800,show_spinner=False)
+def get_daily_histories(player_ids):
+    def fetch(pid):
+        try:
+            payload=fetch_defense_json(f"{WEB_URL}/athletes/{pid}/gamelog")
+            return pid,parse_player_gamelog(payload,True)
+        except (ValueError,TypeError,KeyError,AttributeError):
+            return pid,pd.DataFrame()
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        return dict(executor.map(fetch,player_ids))
+
+
+def calculate_daily_player(candidate,history,defense_profile,league_averages,injuries,venue_lookup):
+    if history is None or history.empty:
+        return None
+    stats=history.copy()
+    for col in ("PTS","REB","AST","MIN","3PM","3PA"):
+        if col not in stats:
+            stats[col]=None
+        stats[col]=pd.to_numeric(stats[col],errors="coerce")
+    # Même historique et même moteur que la fiche individuelle.
+    if "_venue" in stats and stats["_venue"].eq("").any():
+        stats=fill_missing_venues(stats,venue_lookup)
+    game=candidate["game"]
+    head=get_head_to_head(stats,game)
+    splits,_,_=get_venue_splits(stats)
+    rows=build_prediction_rows(stats,list(DAILY_LABELS),DAILY_LABELS,defense_profile,league_averages,
+                               head,splits,game["home_away"])
+    if not rows:
+        return None
+    own_injuries=(injuries or {}).get(candidate["team"]["id"],[])
+    injury=find_player_injury(own_injuries,candidate["player"])
+    status=injury["status"] if injury else ("unlisted" if injuries is not None else "unknown")
+    return {**candidate,"rows":rows,"status":status,"calculated_at":pd.Timestamp.now(tz="UTC")}
+
+
+def calculate_daily_batch(candidates,defense_frame,injury_groups):
+    histories=get_daily_histories(tuple(sorted({c["player"]["id"] for c in candidates})))
+    lookups={};defenses={};results=[];skipped=0
+    for candidate in candidates:
+        game=candidate["game"]
+        if tracking_timestamp(game["date"])<=pd.Timestamp.now(tz="UTC"):
+            skipped+=1
+            continue
+        team_id=candidate["team"]["id"]
+        opponent_id=game["opponent_id"]
+        frame=histories.get(candidate["player"]["id"])
+        if frame is None or frame.empty:
+            skipped+=1
+            continue
+        if team_id not in lookups and "_venue" in frame and frame["_venue"].eq("").any():
+            lookups[team_id]=get_team_venue_lookup(team_id)
+        if opponent_id not in defenses:
+            _,profile,league=summarize_defense_sample(defense_frame,opponent_id)
+            defenses[opponent_id]=(profile,league)
+        try:
+            record=calculate_daily_player(candidate,frame,*defenses[opponent_id],injury_groups,lookups.get(team_id,{}))
+        except (ValueError,TypeError,KeyError,AttributeError):
+            record=None
+        if record:
+            results.append(record)
+        else:
+            skipped+=1
+    return results,skipped
+
+
+def daily_display_row(record,stat):
+    lookup={r["Statistique"]:r for r in record["rows"]}
+    current=lookup.get(DAILY_LABELS[stat],{})
+    row={"Joueur":record["player"]["name"],"Équipe":record["team"]["name"],
+         "Adversaire":record["game"]["opponent"],
+         "Match (Paris)":record["game"]["date"].tz_convert("Europe/Paris").strftime("%d/%m %H:%M"),
+         "Lieu":{"home":"Domicile","away":"Extérieur","neutral":"Neutre"}.get(record["game"]["home_away"],"N/D"),
+         "Disponibilité ESPN":INJURY_LABELS.get(record["status"],"Inconnue"),
+         "Projection de base (stat.)":current.get("Projection de base"),
+         "Après défense (stat.)":current.get("Après défense"),
+         "Stabilité /100 (stat.)":current.get("Indice de stabilité /100"),
+         "Impact défensif (stat.)":current.get("Impact défensif","N/D")}
+    for key,label in DAILY_LABELS.items():
+        row[key]=lookup.get(label,{}).get("Projection ajustée")
+    return row
+
+
+def filter_daily_records(records,stat,team_id="",query="",minimum_stability=0,include_out=False,now=None):
+    now=now if now is not None else pd.Timestamp.now(tz="UTC")
+    selected=[]
+    for record in records:
+        if record["game"]["date"]<=now or (team_id and record["team"]["id"]!=team_id):
+            continue
+        if query.strip() and normalize_team_name(query) not in normalize_team_name(record["player"]["name"]):
+            continue
+        if not include_out and record["status"]=="out":
+            continue
+        row=daily_display_row(record,stat)
+        if row[stat] is None or (row["Stabilité /100 (stat.)"] or 0)<minimum_stability:
+            continue
+        selected.append((record,row))
+    return sorted(selected,key=lambda p:(-p[1][stat],-(p[1]["Stabilité /100 (stat.)"] or 0),p[1]["Joueur"]))
+
+
+def bulk_save_daily_records(records):
+    team_ids=tuple(sorted({r["team"]["id"] for r in records}))
+    def fetch(tid):
+        return tid,fetch_defense_json(f"{BASE_URL}/teams/{tid}/schedule")
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        schedules=dict(executor.map(fetch,team_ids))
+    saved=duplicates=failed=0
+    for record in records:
+        try:
+            snapshot=create_prediction_snapshot(record["game"],record["team"],record["player"],
+                record["rows"],DAILY_LABELS,schedules.get(record["team"]["id"],{}))
+            if save_tracking_snapshot(snapshot):
+                saved+=1
+            else:
+                duplicates+=1
+        except (ValueError,sqlite3.Error,OSError):
+            failed+=1
+    return saved,duplicates,failed
+
+
+
+# --------------------------------------------------
+# PRONO DU JOUR - COTES REELLES / QUOTA GRATUIT
+# --------------------------------------------------
+
+ODDS_ROOT="https://api.the-odds-api.com/v4/sports/basketball_nba"
+ODDS_TEAM_MARKETS="h2h,spreads,totals"
+ODDS_PLAYER_MARKETS={"player_points":"PTS","player_rebounds":"REB","player_assists":"AST","player_threes":"3PM"}
+ODDS_DAILY_BUDGET=15
+ODDS_MIN_PRICE=1.70
+ODDS_MIN_OBSERVATIONS=12
+
+
+def read_odds_key():
+    value=os.environ.get("ODDS_API_KEY","").strip()
+    if value:
+        return value
+    try:
+        return str(st.secrets.get("ODDS_API_KEY","") or "").strip()
+    except Exception:
+        return ""
+
+
+def get_odds_once(day,job,endpoint,params,cost,api_key):
+    """Réservation SQLite atomique avant l'appel : 1 appel par tâche et journée NBA."""
+    day=str(day)
+    checked=pd.Timestamp.now(tz="UTC").isoformat()
+    def init(conn):
+        conn.execute("""CREATE TABLE IF NOT EXISTS odds_daily_cache (
+            day TEXT NOT NULL, job TEXT NOT NULL, checked TEXT NOT NULL,
+            reserved INTEGER NOT NULL, remaining INTEGER, status TEXT NOT NULL,
+            payload TEXT, PRIMARY KEY(day,job)
+        )""")
+        conn.commit()
+    with closing(tracking_connection()) as conn:
+        init(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        row=conn.execute("SELECT payload,status,checked,remaining FROM odds_daily_cache WHERE day=? AND job=?",(day,job)).fetchone()
+        if row:
+            conn.commit()
+            return {"data":json.loads(row[0]) if row[0] else None,"status":row[1],"checked":row[2],"remaining":row[3]}
+        if endpoint is None:
+            conn.commit()
+            return {"data":None,"status":"skipped","checked":checked,"remaining":None}
+        spent=conn.execute("SELECT COALESCE(SUM(reserved),0) FROM odds_daily_cache WHERE day=?",(day,)).fetchone()[0]
+        remaining=conn.execute("SELECT remaining FROM odds_daily_cache WHERE day=? AND remaining IS NOT NULL ORDER BY checked DESC LIMIT 1",(day,)).fetchone()
+        if spent+cost>ODDS_DAILY_BUDGET or (remaining and remaining[0]<cost):
+            conn.commit()
+            return {"data":None,"status":"quota","checked":checked,"remaining":remaining[0] if remaining else None}
+        conn.execute("INSERT INTO odds_daily_cache(day,job,checked,reserved,status) VALUES(?,?,?,?,?)",(day,job,checked,cost,"pending"))
+        conn.commit()
+    result=None;status="unavailable";left=None
+    try:
+        r=requests.get(ODDS_ROOT+endpoint,params={**params,"apiKey":api_key},timeout=(4,12))
+        try:
+            left=int(r.headers.get("x-requests-remaining",""))
+        except (ValueError,TypeError):
+            left=None
+        if r.status_code==200:
+            result=r.json()
+            status="ok" if isinstance(result,(dict,list)) else "unavailable"
+            if status!="ok":
+                result=None
+        elif r.status_code in (401,403):
+            status="auth"
+        elif r.status_code in (429,402):
+            status="quota"
+    except (requests.RequestException,ValueError):
+        pass
+    with closing(tracking_connection()) as conn,conn:
+        conn.execute("UPDATE odds_daily_cache SET payload=?,status=?,remaining=? WHERE day=? AND job=?",
+                     (json.dumps(result,ensure_ascii=False) if result is not None else None,status,left,day,job))
+    return {"data":result,"status":status,"checked":checked,"remaining":left}
+
+
+def odds_team_names(team):
+    names={normalize_team_name(v) for v in (team.get("name"),team.get("abbreviation"),*team.get("aliases",())) if v}
+    if "laclippers" in names or "losangelesclippers" in names:
+        names.update({"laclippers","losangelesclippers"})
+    if "lalakers" in names or "losangeleslakers" in names:
+        names.update({"lalakers","losangeleslakers"})
+    return names
+
+
+def match_odds_event(event, games, now=None):
+    if not isinstance(event,dict):
+        return None
+    now=now if now is not None else pd.Timestamp.now(tz="UTC")
+    when=tracking_timestamp(event.get("commence_time"))
+    if when is None or when<=now:
+        return None
+    home=normalize_team_name(event.get("home_team"))
+    away=normalize_team_name(event.get("away_team"))
+    candidates=[g for g in games if g["date"]>now
+                and abs((g["date"]-when).total_seconds())<=7200
+                and home in odds_team_names(g["home"])
+                and away in odds_team_names(g["away"])]
+    return candidates[0] if len(candidates)==1 else None
+
+
+def half_point(value):
+    try:
+        number=float(value)
+        return number if math.isfinite(number) and abs((number*2)%2-1)<1e-8 else None
+    except (ValueError,TypeError):
+        return None
+
+
+def market_selections(event,game,checked,region,player=False):
+    """Marchés complets uniquement ; lignes entières exclues (risque de remboursement)."""
+    output=[]
+    checked_at=tracking_timestamp(checked)
+    if checked_at is None:
+        return output
+    for book in event.get("bookmakers",[]) if isinstance(event,dict) else []:
+        book_name=str(book.get("title") or book.get("key") or "").strip()
+        if not book_name:
+            continue
+        for market in book.get("markets") or []:
+            key=market.get("key")
+            if player and key not in ODDS_PLAYER_MARKETS or not player and key not in ("h2h","spreads","totals"):
+                continue
+            updated=tracking_timestamp(market.get("last_update") or book.get("last_update"))
+            # Ne jamais retenir une cote déjà ancienne lors de la récupération.
+            if updated is not None and abs((checked_at-updated).total_seconds())>3600:
+                continue
+            outcomes=market.get("outcomes") or []
+            for outcome in outcomes:
+                price=tracking_number(outcome.get("price"))
+                if price is None or price<ODDS_MIN_PRICE or price>100:
+                    continue
+                name=str(outcome.get("name") or "")
+                normalized=name.casefold()
+                line=half_point(outcome.get("point")) if key!="h2h" else None
+                if key!="h2h" and line is None:
+                    continue
+                selection={"event_id":game["event_id"],"game":game,"market":key,
+                           "bookmaker":book_name,"region":region,"odds":price,
+                           "line":line,"checked_at":checked_at.isoformat(),
+                           "market_updated":updated.isoformat() if updated is not None else None}
+                if player:
+                    desc=str(outcome.get("description") or "").strip()
+                    if not desc or normalized not in ("over","under"):
+                        continue
+                    # Chaque ligne doit proposer les deux sens dans la même source.
+                    opposite="under" if normalized=="over" else "over"
+                    if not any(str(o.get("name","")).casefold()==opposite and
+                               normalize_team_name(o.get("description"))==normalize_team_name(desc) and
+                               half_point(o.get("point"))==line and
+                               (tracking_number(o.get("price")) or 0)>1 for o in outcomes):
+                        continue
+                    selection.update({"kind":"player","player_name":desc,"stat":ODDS_PLAYER_MARKETS[key],"direction":normalized})
+                elif key=="totals":
+                    if normalized not in ("over","under"):
+                        continue
+                    opposite="under" if normalized=="over" else "over"
+                    if not any(str(o.get("name","")).casefold()==opposite and half_point(o.get("point"))==line
+                               and (tracking_number(o.get("price")) or 0)>1 for o in outcomes):
+                        continue
+                    selection.update({"kind":"team","direction":normalized})
+                else:
+                    if normalize_team_name(name) in odds_team_names(game["home"]):
+                        side="home"
+                    elif normalize_team_name(name) in odds_team_names(game["away"]):
+                        side="away"
+                    else:
+                        continue
+                    other="away" if side=="home" else "home"
+                    # H2H à deux issues seulement (basketball avec prolongations).
+                    if key=="h2h" and len(outcomes)!=2:
+                        continue
+                    if not any(normalize_team_name(o.get("name")) in odds_team_names(game[other])
+                               and (tracking_number(o.get("price")) or 0)>1
+                               and (key=="h2h" or half_point(o.get("point"))==-line) for o in outcomes):
+                        continue
+                    selection.update({"kind":"team","side":side})
+                output.append(selection)
+    return output
+
+
+def prepare_team_model(frame):
+    """Estimation collective simple, résidus chronologiques sans utiliser le match évalué."""
+    history={};margin_residuals=[];total_residuals=[]
+    if frame.empty or not {"event_id","team_id","date","points"}.issubset(frame.columns):
+        return history,margin_residuals,total_residuals
+    def score_forecast(a,b,min_match=2):
+        va,vb=history.get(a,[]),history.get(b,[])
+        if len(va)<min_match or len(vb)<min_match:
+            return None
+        a_off=sum(x[0] for x in va[-10:])/len(va[-10:])
+        a_def=sum(x[1] for x in va[-10:])/len(va[-10:])
+        b_off=sum(x[0] for x in vb[-10:])/len(vb[-10:])
+        b_def=sum(x[1] for x in vb[-10:])/len(vb[-10:])
+        return (a_off+b_def)/2,(b_off+a_def)/2
+    games=[]
+    for _,part in frame.groupby("event_id"):
+        if len(part)!=2 or part["team_id"].nunique()!=2:
+            continue
+        rows=part.sort_values("team_id").to_dict("records")
+        first,second=rows
+        a,b=str(first["team_id"]),str(second["team_id"])
+        # Points de l'adversaire dans chaque ligne défensive.
+        a_score,b_score=tracking_number(second["points"]),tracking_number(first["points"])
+        when=tracking_timestamp(first["date"])
+        if a_score is None or b_score is None or when is None or when>=pd.Timestamp.now(tz="UTC"):
+            continue
+        games.append((when,a,b,a_score,b_score))
+    for _,a,b,a_score,b_score in sorted(games,key=lambda x:x[0]):
+        forecast=score_forecast(a,b)
+        if forecast is not None:
+            margin_residuals.append((a_score-b_score)-(forecast[0]-forecast[1]))
+            total_residuals.append((a_score+b_score)-(forecast[0]+forecast[1]))
+        history.setdefault(a,[]).append((a_score,b_score))
+        history.setdefault(b,[]).append((b_score,a_score))
+    return history,margin_residuals,total_residuals
+
+
+def team_selection_samples(selection,team_model):
+    history,margin_residuals,total_residuals=team_model
+    game=selection["game"]
+    ids=sorted((game["home"]["id"],game["away"]["id"]))
+    a,b=ids
+    va,vb=history.get(a,[]),history.get(b,[])
+    if len(va)<3 or len(vb)<3:
+        return [],None
+    a_off=sum(x[0] for x in va[-10:])/len(va[-10:])
+    a_def=sum(x[1] for x in va[-10:])/len(va[-10:])
+    b_off=sum(x[0] for x in vb[-10:])/len(vb[-10:])
+    b_def=sum(x[1] for x in vb[-10:])/len(vb[-10:])
+    pa,pb=(a_off+b_def)/2,(b_off+a_def)/2
+    if selection["market"]=="totals":
+        projected=pa+pb
+        samples=[round(projected+e) for e in total_residuals]
+        good=[v>selection["line"] if selection["direction"]=="over" else v<selection["line"] for v in samples]
+    else:
+        direction=1 if game[selection["side"]]["id"]==a else -1
+        projected=direction*(pa-pb)
+        samples=[round(direction*(pa-pb+e)) for e in margin_residuals]
+        if selection["market"]=="h2h":
+            good=[v>0 for v in samples if v!=0]
+        else:
+            good=[v+selection["line"]>0 for v in samples]
+    return good,projected
+
+
+def rolling_player_residuals(frame,stat):
+    """Erreurs rétrospectives de la moyenne pondérée, uniquement matchs précédents."""
+    if frame.empty or stat not in frame or "Date" not in frame:
+        return []
+    valid=frame.copy()
+    valid["_t"]=valid["Date"].apply(tracking_timestamp)
+    valid[stat]=pd.to_numeric(valid[stat],errors="coerce")
+    valid=valid.loc[valid["_t"].notna() & valid["_t"].lt(pd.Timestamp.now(tz="UTC")) & valid[stat].notna()]
+    if "MIN" in valid:
+        mins=pd.to_numeric(valid["MIN"],errors="coerce")
+        valid=valid.loc[mins.isna() | mins.gt(0) | valid[stat].gt(0)]
+    valid=valid.sort_values("_t").reset_index(drop=True)
+    values=valid[stat].tolist()
+    errors=[]
+    for i in range(5,len(values)):
+        older=list(reversed(values[max(0,i-20):i]))
+        base=sum(weight*(sum(older[:n])/len(older[:n])) for n,weight in ((5,.5),(10,.3),(20,.2)))
+        error=values[i]-base
+        if math.isfinite(error):
+            errors.append(error)
+    return errors[-30:]
+
+
+def recorded_player_residuals(records,player_id,stat):
+    errors=[]
+    for record in records:
+        snap=record["snapshot"];res=record.get("result") or {}
+        if (record.get("source")=="local" and snap["model"]==TRACKING_MODEL and
+            snap["player_id"]==str(player_id) and res.get("status")=="played" and stat in snap["forecasts"]):
+            actual=tracking_number(res.get("actuals",{}).get(stat))
+            if actual is not None:
+                errors.append((snap["game_at"],actual-snap["forecasts"][stat]["final"]))
+    return [v for _,v in sorted(errors)[-30:]]
+
+
+def score_prono_selection(selection,hits,projected,method):
+    # Lissage simple et borne de sélection, pas une probabilité validée.
+    n=len(hits)
+    if n<ODDS_MIN_OBSERVATIONS or projected is None or not math.isfinite(projected):
+        return None
+    p=(sum(hits)+1)/(n+2)
+    implied=1/selection["odds"]
+    # Ne pas retenir une fréquence estimée inférieure au seuil implicite de la cote.
+    if p<implied+.02:
+        return None
+    # Borne de Wilson à 80 % : repère prudent, pas un intervalle garanti
+    # (les observations ne sont ni indépendantes ni identiquement distribuées).
+    z=1.28155
+    observed=sum(hits)/n
+    lower=(observed+z*z/(2*n)-z*math.sqrt(observed*(1-observed)/n+z*z/(4*n*n)))/(1+z*z/n)
+    return {**selection,"estimate":p,"observations":n,"hits":int(sum(hits)),
+            "lower":lower,"projected":projected,"method":method}
+
+
+def choose_daily_prono(candidates,now=None):
+    now=now if now is not None else pd.Timestamp.now(tz="UTC")
+    eligible=[c for c in candidates if c["game"]["date"]>now and c["odds"]>=ODDS_MIN_PRICE and
+              (now-tracking_timestamp(c["checked_at"])).total_seconds()<=12*3600]
+    # Priorité à la fréquence estimée ; départage par échantillon puis cote.
+    return max(eligible,key=lambda c:(c["estimate"],c["observations"],c["odds"])) if eligible else None
+
+
+def fetch_daily_prono_inputs(day,games,key):
+    """Un instantané collectif et trois matchs individuels, une seule fois par journée."""
+    collective=get_odds_once(day,"collective","/odds",
+        {"regions":"eu","markets":ODDS_TEAM_MARKETS,"oddsFormat":"decimal","dateFormat":"iso"},3,key)
+    events=get_odds_once(day,"events","/events",{"dateFormat":"iso"},0,key)
+    selections=[];statuses=[collective["status"],events["status"]]
+    remaining=collective.get("remaining")
+    for event in collective.get("data") or []:
+        game=match_odds_event(event,games)
+        if game:
+            selections.extend(market_selections(event,game,collective["checked"],"EU"))
+    # Réserver des emplacements fixes par jour. Même si des matchs commencent
+    # entre deux visites, jamais plus de trois requêtes payantes de props.
+    eligible=[]
+    for event in events.get("data") or []:
+        game=match_odds_event(event,games)
+        eid=str(event.get("id") or "") if isinstance(event,dict) else ""
+        if game and re.fullmatch(r"[a-zA-Z0-9_-]{1,80}",eid):
+            eligible.append((game["date"],eid,event,game))
+    eligible.sort(key=lambda x:(x[0],x[1]))
+    for slot in range(3):
+        endpoint="/events/"+eligible[slot][1]+"/odds" if slot<len(eligible) else None
+        props=get_odds_once(day,f"props_{slot}",endpoint,
+            {"regions":"us","markets":",".join(ODDS_PLAYER_MARKETS),"oddsFormat":"decimal","dateFormat":"iso"},4,key)
+        statuses.append(props["status"])
+        if props.get("remaining") is not None:
+            remaining=props["remaining"]
+        # Une place peut contenir l'instantané d'un autre match déjà commencé.
+        payload=props.get("data")
+        if isinstance(payload,dict):
+            matched=match_odds_event(payload,games)
+            if matched:
+                selections.extend(market_selections(payload,matched,props["checked"],"US",player=True))
+    return selections,statuses,remaining
+
+
+@st.cache_data(ttl=1800,show_spinner=False)
+def calculate_prono_day(day,team_ids,_key):
+    games,available=get_daily_games(day,team_ids)
+    now=pd.Timestamp.now(tz="UTC")
+    games=[g for g in games if g["date"]>now]
+    if not available or not games:
+        return {"candidates":[],"message":"Aucune rencontre à venir ou calendrier ESPN indisponible.","remaining":None,"markets":0}
+    selections,statuses,remaining=fetch_daily_prono_inputs(day,games,_key)
+    if not selections:
+        message=("Clé The Odds API refusée : vérifie ODDS_API_KEY dans les Secrets." if "auth" in statuses
+                 else "Quota de cotes atteint." if "quota" in statuses else
+                 "Aucune cote fraîche éligible reçue pour les rencontres du jour.")
+        return {"candidates":[],"message":message,"remaining":remaining,"markets":0}
+    defense_frame,_=get_espn_defense_sample(team_ids)
+    team_model=prepare_team_model(defense_frame)
+    scored=[]
+    for selection in selections:
+        if selection["kind"]=="team":
+            hits,projected=team_selection_samples(selection,team_model)
+            value=score_prono_selection(selection,hits,projected,"Scores collectifs récents et résidus chronologiques ESPN")
+            if value:
+                scored.append(value)
+    player_selections=[x for x in selections if x["kind"]=="player"]
+    if player_selections:
+        wanted_game_ids={x["event_id"] for x in player_selections}
+        selected_games=[g for g in games if g["event_id"] in wanted_game_ids]
+        selected_team_ids=tuple(sorted({g[side]["id"] for g in selected_games for side in ("home","away")}))
+        rosters=get_daily_rosters(selected_team_ids)
+        candidates=make_daily_candidates(selected_games,rosters)
+        indexed={}
+        for candidate in candidates:
+            k=(candidate["game"]["event_id"],normalize_team_name(candidate["player"]["name"]))
+            indexed.setdefault(k,[]).append(candidate)
+        matching={}
+        for selection in player_selections:
+            k=(selection["event_id"],normalize_team_name(selection["player_name"]))
+            if len(indexed.get(k,[]))==1:
+                matching[k]=indexed[k][0]
+        # Ne charger que les joueurs effectivement cotés, par lots.
+        histories={}
+        pids=sorted({c["player"]["id"] for c in matching.values()})
+        for i in range(0,len(pids),DAILY_BATCH_SIZE):
+            histories.update(get_daily_histories(tuple(pids[i:i+DAILY_BATCH_SIZE])))
+        injuries,_=get_nba_injury_report()
+        try:
+            journal=load_tracking_records()
+        except (sqlite3.Error,OSError,ValueError):
+            journal=[]
+        lookups={};profiles={};calculated={}
+        for k,candidate in matching.items():
+            tid=candidate["team"]["id"];oid=candidate["game"]["opponent_id"]
+            frame=histories.get(candidate["player"]["id"])
+            if frame is None or frame.empty:
+                continue
+            # Une absence signalée ou une incertitude explicite ne doit pas
+            # devenir un prono conditionnel présenté comme si le joueur était disponible.
+            if injuries is None:
+                continue
+            injury=find_player_injury(injuries.get(tid,[]),candidate["player"])
+            if injury and injury["status"] not in ("available","probable"):
+                continue
+            if tid not in lookups and "_venue" in frame and frame["_venue"].eq("").any():
+                lookups[tid]=get_team_venue_lookup(tid)
+            if oid not in profiles:
+                _,p,l=summarize_defense_sample(defense_frame,oid)
+                profiles[oid]=(p,l)
+            try:
+                result=calculate_daily_player(candidate,frame,*profiles[oid],injuries,lookups.get(tid,{}))
+                if result:
+                    calculated[k]=(result,frame)
+            except (TypeError,ValueError,KeyError,AttributeError):
+                continue
+        residual_cache={}
+        for selection in player_selections:
+            k=(selection["event_id"],normalize_team_name(selection["player_name"]))
+            if k not in calculated:
+                continue
+            result,frame=calculated[k]
+            stat=selection["stat"]
+            row=next((x for x in result["rows"] if x["Statistique"]==DAILY_LABELS[stat]),None)
+            if not row:
+                continue
+            projected=tracking_number(row["Projection ajustée"])
+            if projected is None:
+                continue
+            residual_key=(result["player"]["id"],stat)
+            if residual_key not in residual_cache:
+                errors=recorded_player_residuals(journal,residual_key[0],stat)
+                if len(errors)>=ODDS_MIN_OBSERVATIONS:
+                    method="Résidus du journal avant match (projections ajustées)"
+                else:
+                    errors=rolling_player_residuals(frame,stat)
+                    method="Résidus historiques de la moyenne pondérée (approximation non calibrée)"
+                residual_cache[residual_key]=(errors,method)
+            errors,method=residual_cache[residual_key]
+            samples=[max(0,round(projected+e)) for e in errors]
+            hits=[v>selection["line"] if selection["direction"]=="over" else v<selection["line"] for v in samples]
+            val=score_prono_selection(selection,hits,projected,method)
+            if val:
+                val["player_name"]=result["player"]["name"]
+                val["team_name"]=result["team"]["name"]
+                val["status"]=result["status"]
+                scored.append(val)
+    return {"candidates":scored,"message":"Aucune sélection suffisamment étayée avec une cote ≥ 1,70.",
+            "remaining":remaining,"markets":len(selections)}
+
+
+def describe_prono(selection):
+    line=selection.get("line")
+    if selection["kind"]=="player":
+        sign="Plus de" if selection["direction"]=="over" else "Moins de"
+        return f"{selection['player_name']} — {sign} {line:g} {DAILY_LABELS[selection['stat']].lower()}"
+    if selection["market"]=="h2h":
+        return f"Victoire {selection['game'][selection['side']]['name']}"
+    if selection["market"]=="spreads":
+        return f"{selection['game'][selection['side']]['name']} — handicap {line:+g}"
+    sign="Plus de" if selection["direction"]=="over" else "Moins de"
+    return f"{sign} {line:g} points (total du match)"
+
+
+def render_prono_card(teams):
+    # Compatible avec les versions Streamlit acceptant un conteneur bordé.
+    try:
+        container=st.container(border=True)
+    except TypeError:
+        container=st.container()
+    with container:
+        st.subheader("🎯 Le prono du jour")
+        key=read_odds_key()
+        if not key:
+            st.info("Clé ODDS_API_KEY absente. Ajoute-la dans les Secrets Streamlit.")
+            return
+        if not teams:
+            st.info("Aucune donnée d'équipe disponible.")
+            return
+        try:
+            day=pd.Timestamp.now(tz="America/New_York").date()
+            with st.spinner("Analyse des cotes et des statistiques NBA du jour..."):
+                data=calculate_prono_day(day,tuple(sorted(str(t["id"]) for t in teams)),key)
+            choice=choose_daily_prono(data["candidates"])
+            if not choice:
+                st.info(data["message"])
+            else:
+                st.write("**"+describe_prono(choice)+"**")
+                st.caption(daily_match_label(choice["game"])+" (heure de Paris)")
+                c1,c2=st.columns(2)
+                c1.metric("Cote relevée",f"{choice['odds']:.2f}")
+                c2.metric("Fréquence estimée (exploratoire)",f"{choice['estimate']*100:.0f} %")
+                st.caption(
+                    f"{choice['bookmaker']} · région {choice['region']} · "
+                    f"relevé {tracking_timestamp(choice['checked_at']).tz_convert('Europe/Paris').strftime('%d/%m %H:%M')} (Paris). "
+                    f"{choice['hits']}/{choice['observations']} simulations favorables ; {choice['method']}."
+                )
+                st.caption("Ce chiffre n'est pas une probabilité calibrée. La cote peut avoir changé et sa disponibilité locale n'est pas garantie. ")
+                if choice["kind"]=="player":
+                    st.caption("Projection conditionnelle à la participation du joueur : "+f"{choice['projected']:.1f}.")
+            remaining=data.get("remaining")
+            if remaining is not None:
+                st.caption(f"Crédits API restants lors du dernier relevé : {remaining}.")
+            st.caption("Une mise à jour par journée NBA : jusqu'à 15 crédits, marchés collectifs et au maximum trois rencontres pour les joueurs. Aucune mise automatique.")
+        except (ValueError,TypeError,KeyError,AttributeError,IndexError,sqlite3.Error,OSError):
+            st.info("Le prono est momentanément indisponible. Les autres fonctionnalités restent accessibles.")
+
+
 # --------------------------------------------------
 # INTERFACE
 # --------------------------------------------------
@@ -1651,6 +2457,7 @@ page = st.sidebar.radio(
         "Équipes NBA",
         "Analyse des joueurs",
         "Prédictions NBA",
+        "Prédictions du jour",
         "Suivi des prédictions"
     ]
 )
@@ -1674,6 +2481,9 @@ if page == "Accueil":
         "informatif. Elles ne garantissent aucun résultat."
     )
 
+    teams = get_nba_teams()
+    render_prono_card(teams)
+
     games = get_nba_games()
 
     col1, col2 = st.columns(2)
@@ -1682,7 +2492,7 @@ if page == "Accueil":
         st.metric("Matchs récupérés", len(games))
 
     with col2:
-        st.metric("Équipes NBA disponibles", len(get_nba_teams()))
+        st.metric("Équipes NBA disponibles", len(teams))
 
     st.subheader("Matchs NBA")
 
@@ -1964,33 +2774,6 @@ elif page == "Prédictions NBA":
         "3PM": "Tirs à 3 points réussis"
     }
 
-    def estimate_next_game(frame, stat):
-        values = frame[stat].dropna().head(20)
-        if values.empty:
-            return None, 0, None
-
-        weighted_total = 0.0
-        weight_total = 0.0
-        for window, weight in [(5, 0.50), (10, 0.30), (20, 0.20)]:
-            window_values = values.head(window)
-            if not window_values.empty:
-                weighted_total += float(window_values.mean()) * weight
-                weight_total += weight
-
-        estimate = weighted_total / weight_total if weight_total else None
-        recent = values.head(10)
-        sample_size = len(recent)
-        mean_value = float(recent.mean()) if sample_size else 0.0
-        std_value = float(recent.std(ddof=0)) if sample_size else 0.0
-        coefficient = std_value / mean_value if sample_size >= 2 and mean_value > 0 else None
-
-        sample_score = min(sample_size / 10, 1.0) * 60
-        stability_score = (
-            40 * max(0.0, 1.0 - min(coefficient, 1.0))
-            if coefficient is not None else 20.0
-        )
-        return estimate, round(sample_score + stability_score), coefficient
-
     confrontations = get_head_to_head(player_stats, next_game)
 
     st.subheader("🤝 Historique contre le prochain adversaire")
@@ -2194,33 +2977,10 @@ elif page == "Prédictions NBA":
         st.caption("Pas de scénario supplémentaire : aucun coéquipier déclaré absent et identifié pour un prochain match connu.")
     scenario_factor = scenario["factor"] if scenario and scenario["factor"] is not None else None
 
-    prediction_rows = []
-    for stat in prediction_stats:
-        base_estimate, stability, coefficient = estimate_next_game(player_stats, stat)
-        if base_estimate is None:
-            continue
-        adjusted_estimate, defense_note = adjust_projection_for_defense(
-            base_estimate, stat, defense_profile, league_averages
-        )
-        h2h_estimate, h2h_note = adjust_projection_for_head_to_head(
-            base_estimate, adjusted_estimate, confrontations, stat
-        )
-        final_estimate, venue_note = adjust_projection_for_venue(
-            h2h_estimate, venue_splits, stat, next_venue
-        )
-        prediction_rows.append({
-            "Statistique": prediction_labels[stat],
-            "Projection de base": round(base_estimate, 1),
-            "Après défense": round(adjusted_estimate, 1),
-            "Après confrontations": round(h2h_estimate, 1),
-            "Projection ajustée": round(final_estimate, 1),
-            "Indice de stabilité /100": stability,
-            "Impact défensif": defense_note,
-            "Impact confrontations": h2h_note,
-            "Impact domicile / extérieur": venue_note
-        })
-        if scenario_factor is not None:
-            prediction_rows[-1]["Scénario si coéquipier absent"] = round(final_estimate*scenario_factor,1)
+    prediction_rows = build_prediction_rows(
+        player_stats, prediction_stats, prediction_labels, defense_profile, league_averages,
+        confrontations, venue_splits, next_venue, scenario_factor
+    )
 
     if prediction_rows:
         st.subheader(f"📈 Projections de {selected_player_name} (si le joueur participe)")
@@ -2327,6 +3087,153 @@ elif page == "Prédictions NBA":
 
 
 
+
+
+# --------------------------------------------------
+# PREDICTIONS DU JOUR
+# --------------------------------------------------
+
+elif page == "Prédictions du jour":
+    st.header("📋 Prédictions du jour")
+    st.caption("Projections de tous les joueurs calculés pour les rencontres NBA qui n'ont pas encore commencé. Elles sont conditionnelles à leur participation.")
+    teams=get_nba_teams()
+    if not teams:
+        st.warning("Liste des équipes NBA indisponible.")
+        st.stop()
+    team_ids=tuple(sorted(str(t["id"]) for t in teams))
+    today=pd.Timestamp.now(tz="America/New_York").date()
+    selected_date=st.date_input("Date des matchs (calendrier NBA, heure de New York)",value=today,
+                                min_value=today,max_value=today+timedelta(days=7),key="daily_date")
+    if st.button("🔄 Actualiser les rencontres et données",key="daily_refresh"):
+        get_daily_games.clear()
+        get_daily_rosters.clear()
+        get_daily_histories.clear()
+        get_espn_defense_sample.clear()
+        get_nba_injury_report.clear()
+        get_team_venue_lookup.clear()
+        st.session_state.pop("daily_board",None)
+        st.rerun()
+    games,available=get_daily_games(selected_date,team_ids)
+    now=pd.Timestamp.now(tz="UTC")
+    games=[g for g in games if g["date"]>now]
+    if not available:
+        st.warning("Le calendrier ESPN est momentanément indisponible.")
+        st.stop()
+    if not games:
+        st.info("Aucune rencontre à venir sur cette date. Essaie la prochaine journée NBA.")
+        st.stop()
+    game_map={g["event_id"]:g for g in games}
+    date_key=selected_date.isoformat()
+    chosen_ids=st.multiselect("Rencontres à analyser",list(game_map),default=list(game_map),
+                              format_func=lambda eid:daily_match_label(game_map[eid]),key="daily_games_"+date_key)
+    selected_games=[g for g in games if g["event_id"] in chosen_ids]
+    signature=(date_key,tuple((g["event_id"],g["date"].isoformat()) for g in selected_games))
+    board=st.session_state.get("daily_board")
+    if not board or board.get("signature")!=signature:
+        board={"signature":signature,"candidates":[],"records":[],"cursor":0,"skipped":0,
+               "loaded":False,"missing_teams":[]}
+        st.session_state["daily_board"]=board
+    st.metric("Rencontres sélectionnées",len(selected_games))
+    if not selected_games:
+        st.info("Sélectionne au moins une rencontre.")
+        st.stop()
+
+    col_batch,col_all=st.columns(2)
+    if not board["loaded"]:
+        run_batch=col_batch.button("Calculer le premier lot de joueurs",key="daily_first_batch")
+        run_all=col_all.button("Calculer tous les joueurs sélectionnés",key="daily_all_first")
+    else:
+        unfinished=board["cursor"]<len(board["candidates"])
+        run_batch=col_batch.button("Calculer les 32 joueurs suivants",disabled=not unfinished,key="daily_next_batch")
+        run_all=col_all.button("Calculer tous les joueurs restants",disabled=not unfinished,key="daily_all_rest")
+    st.caption("Le calcul complet peut prendre plusieurs minutes selon le nombre de matchs. Les lots de 32 évitent les gros chargements ; le filtre ne relance pas le calcul.")
+
+    if run_batch or run_all:
+        if not board["loaded"]:
+            with st.spinner("Récupération des effectifs, du rapport de blessures et du profil défensif récent..."):
+                selected_team_ids=tuple(sorted({g[side]["id"] for g in selected_games for side in ("home","away")}))
+                rosters=get_daily_rosters(selected_team_ids)
+                board["candidates"]=make_daily_candidates(selected_games,rosters)
+                board["missing_teams"]=[tid for tid in selected_team_ids if not rosters.get(tid)]
+                board["defense_frame"],board["defense_info"]=get_espn_defense_sample(team_ids)
+                board["injuries"],board["injury_date"]=get_nba_injury_report()
+                board["loaded"]=True
+        total=len(board["candidates"])
+        end=total if run_all else min(total,board["cursor"]+DAILY_BATCH_SIZE)
+        progress=st.progress(board["cursor"]/max(total,1),text=f"Joueurs traités : {board['cursor']}/{total}")
+        while board["cursor"]<end:
+            stop=min(end,board["cursor"]+DAILY_BATCH_SIZE)
+            batch=board["candidates"][board["cursor"]:stop]
+            results,skipped=calculate_daily_batch(batch,board["defense_frame"],board["injuries"])
+            board["records"].extend(results)
+            board["skipped"]+=skipped
+            board["cursor"]=stop
+            progress.progress(stop/max(total,1),text=f"Joueurs traités : {stop}/{total}")
+            st.session_state["daily_board"]=board
+        progress.empty()
+        st.session_state["daily_board"]=board
+        st.rerun()
+
+    if not board["loaded"]:
+        st.info("Lance le calcul pour afficher les projections. Aucun joueur n'est à sélectionner manuellement.")
+    else:
+        active_records=[record for record in board["records"] if record["game"]["date"]>pd.Timestamp.now(tz="UTC")]
+        counts=st.columns(4)
+        counts[0].metric("Joueurs détectés",len(board["candidates"]))
+        counts[1].metric("Joueurs traités",board["cursor"])
+        counts[2].metric("Projections à venir",len(active_records))
+        counts[3].metric("Non calculés / indisponibles",board["skipped"])
+        if board["missing_teams"]:
+            names={str(t["id"]):t["name"] for t in teams}
+            st.warning("Effectifs indisponibles : "+", ".join(names.get(tid,tid) for tid in board["missing_teams"])+". Ces équipes ne sont pas incluses.")
+        if board["cursor"]<len(board["candidates"]):
+            st.info("Tableau partiel : lance les lots suivants ou le calcul complet pour analyser le reste des effectifs.")
+        if board.get("injuries") is None:
+            st.warning("Rapport des absences indisponible ; les projections restent conditionnelles.")
+        else:
+            st.caption("Rapport ESPN consulté le "+board["injury_date"].tz_convert("Europe/Paris").strftime("%d/%m %H:%M")+" (Paris). Statuts susceptibles d'évoluer.")
+        st.caption("Défense : même comparaison ESPN récente que la fiche individuelle. Les mêmes fonctions calculent les moyennes pondérées, les confrontations et le lieu. Le scénario optionnel d'absence d'un coéquipier n'est pas appliqué au tableau collectif.")
+
+        if active_records:
+            st.subheader("Filtrer et classer les joueurs")
+            team_options={"":"Toutes les équipes"}
+            team_options.update({r["team"]["id"]:r["team"]["name"] for r in active_records})
+            f1,f2,f3=st.columns(3)
+            stat=f1.selectbox("Classer par",list(DAILY_LABELS),format_func=lambda key:DAILY_LABELS[key],key="daily_sort")
+            team_filter=f2.selectbox("Équipe",list(team_options),format_func=lambda tid:team_options[tid],key="daily_team_filter")
+            min_stability=f3.slider("Stabilité minimale /100",0,100,0,key="daily_min_stability")
+            query=st.text_input("Rechercher un joueur",key="daily_search")
+            include_out=st.checkbox("Inclure les joueurs actuellement signalés absents (hypothétique)",value=False,key="daily_include_out")
+            selected=filter_daily_records(active_records,stat,team_filter,query,min_stability,include_out)
+            if not selected:
+                st.info("Aucune projection ne correspond aux filtres.")
+            else:
+                display=pd.DataFrame([row for _,row in selected])
+                cols=["Joueur","Équipe","Adversaire","Match (Paris)","Lieu","Disponibilité ESPN",
+                      "PTS","REB","AST","3PM","Stabilité /100 (stat.)",
+                      "Projection de base (stat.)","Après défense (stat.)","Impact défensif (stat.)"]
+                st.caption(f"{len(display)} joueur(s) affiché(s), classés par {DAILY_LABELS[stat].lower()}. Stabilité : indice descriptif, pas une probabilité.")
+                st.dataframe(display[cols],use_container_width=True,hide_index=True)
+                st.subheader(f"Les 10 projections les plus élevées — {DAILY_LABELS[stat]}")
+                graph=display.head(10).copy()
+                graph["Joueur / équipe"]=graph["Joueur"]+" · "+graph["Équipe"]
+                fig=px.bar(graph.iloc[::-1],x=stat,y="Joueur / équipe",orientation="h",
+                           hover_data=["Adversaire","Disponibilité ESPN","Stabilité /100 (stat.)"],
+                           labels={stat:DAILY_LABELS[stat]})
+                st.plotly_chart(fig,use_container_width=True)
+                st.download_button("Exporter le tableau filtré (CSV)",display[cols].to_csv(index=False).encode("utf-8-sig"),
+                    file_name=f"nba_predictions_{date_key}.csv",mime="text/csv",key="daily_export")
+                st.caption("Enregistrement collectif : les horaires sont revérifiés auprès d'ESPN ; la première projection déjà enregistrée est conservée.")
+                if st.button(f"💾 Enregistrer les {len(selected)} projections affichées",key="daily_save"):
+                    with st.spinner("Vérification avant match et enregistrement dans le journal..."):
+                        saved,duplicates,failed=bulk_save_daily_records([record for record,_ in selected])
+                    st.success(f"{saved} prédiction(s) enregistrée(s), {duplicates} déjà présente(s), {failed} non enregistrée(s).")
+                    if failed:
+                        st.warning("Certains horaires ou statuts n'ont pas pu être confirmés avant match, ou le journal est indisponible.")
+        else:
+            st.info("Aucune projection exploitable pour les joueurs traités, ou les rencontres ont déjà commencé.")
+
+        st.caption("Les projections restent dans la session jusqu'à une actualisation ; exporte ou enregistre-les si tu veux les conserver.")
 
 # --------------------------------------------------
 # SUIVI DES PREDICTIONS
