@@ -7,6 +7,11 @@ import unicodedata
 import plotly.express as px
 from datetime import date, timedelta
 import math
+import sqlite3
+import json
+import os
+from pathlib import Path
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 
 # --------------------------------------------------
@@ -467,6 +472,7 @@ def get_team_next_game(team_id):
         if opponent:
             upcoming.append({
                 "date": event_date,
+                "event_id": str(event.get("id") or ""),
                 "opponent": opponent.get("displayName") or opponent.get("name") or "Adversaire inconnu",
                 "opponent_abbreviation": opponent.get("abbreviation", ""),
                 "opponent_id": str(opponent.get("id") or ""),
@@ -1289,6 +1295,345 @@ def summarize_defense_sample(frame, team_id):
     return table,profile,league
 
 
+
+# --------------------------------------------------
+# SUIVI DES PREDICTIONS - JOURNAL AVANT MATCH
+# --------------------------------------------------
+
+TRACKING_MODEL = "ESPN-defense-h2h-lieu-v1"
+TRACKING_STATS = ("PTS","REB","AST","3PM")
+TRACKING_STAGES = ("base","defense","confrontations","final")
+TRACKING_COLUMNS = {
+    "base":"Projection de base", "defense":"Après défense",
+    "confrontations":"Après confrontations", "final":"Projection ajustée"
+}
+TRACKING_DB = os.environ.get(
+    "NBA_PREDICT_DB_PATH",
+    str(Path(__file__).resolve().with_name("nba_predictions.sqlite3"))
+)
+
+
+def tracking_number(value):
+    # Valeur manquante ou non finie : elle ne doit jamais être convertie en 0.
+    if isinstance(value,bool):
+        return None
+    try:
+        n=float(value)
+        return n if math.isfinite(n) and n>=0 else None
+    except (ValueError,TypeError):
+        return None
+
+
+def tracking_timestamp(value):
+    try:
+        t=pd.to_datetime(value,utc=True,errors="coerce")
+        return t if isinstance(t,pd.Timestamp) and pd.notna(t) else None
+    except (TypeError,ValueError,OverflowError):
+        return None
+
+
+def validate_tracking_snapshot(raw):
+    """Validation de schéma/chronologie. Un fichier importé n'est pas une preuve d'horodatage."""
+    if not isinstance(raw,dict):
+        raise ValueError("Format de prédiction invalide.")
+    ids={}
+    for key in ("event_id","player_id","team_id","opponent_id"):
+        value=str(raw.get(key) or "")
+        if not value.isdigit() or len(value)>20:
+            raise ValueError("Identifiant ESPN invalide.")
+        ids[key]=value
+    if ids["team_id"]==ids["opponent_id"]:
+        raise ValueError("Les équipes doivent être distinctes.")
+    saved=tracking_timestamp(raw.get("saved_at"))
+    game=tracking_timestamp(raw.get("game_at"))
+    if saved is None or game is None or saved>=game or saved>pd.Timestamp.now(tz="UTC"):
+        raise ValueError("La prédiction doit être horodatée avant le match.")
+    forecasts={}
+    for stat,stage_values in (raw.get("forecasts") or {}).items() if isinstance(raw.get("forecasts"),dict) else ():
+        if stat not in TRACKING_STATS or not isinstance(stage_values,dict):
+            continue
+        stages={key:tracking_number(stage_values.get(key)) for key in TRACKING_STAGES}
+        if all(v is not None and v<=300 for v in stages.values()):
+            forecasts[stat]=stages
+    if not forecasts:
+        raise ValueError("Aucune projection exploitable.")
+    return {**ids, "saved_at":saved.isoformat(),"game_at":game.isoformat(),
+            "player":str(raw.get("player") or ids["player_id"])[:150],
+            "team":str(raw.get("team") or ids["team_id"])[:150],
+            "opponent":str(raw.get("opponent") or ids["opponent_id"])[:150],
+            "model":str(raw.get("model") or "inconnu")[:100],
+            "forecasts":forecasts}
+
+
+def verify_pregame_schedule(payload,event_id,team_id,opponent_id,expected_date,now=None):
+    """Vérification fraîche du calendrier à l'enregistrement, jamais après le début."""
+    now=now if now is not None else pd.Timestamp.now(tz="UTC")
+    expected=tracking_timestamp(expected_date)
+    if expected is None or now>=expected:
+        return False
+    if not isinstance(payload,dict):
+        return False
+    for event in payload.get("events") or []:
+        if str(event.get("id") or "")!=str(event_id):
+            continue
+        when=tracking_timestamp(event.get("date"))
+        if when is None or when!=expected or when<=now:
+            return False
+        for competition in event.get("competitions") or []:
+            status=(competition.get("status") or event.get("status") or {}).get("type") or {}
+            ids={str(c.get("team",{}).get("id") or "") for c in competition.get("competitors",[])}
+            is_pre=status.get("state")=="pre" or status.get("name")=="STATUS_SCHEDULED"
+            blocked=status.get("name") in {"STATUS_POSTPONED","STATUS_CANCELED","STATUS_SUSPENDED","STATUS_DELAYED"}
+            if ids=={str(team_id),str(opponent_id)} and is_pre and not blocked and status.get("completed") is not True:
+                return True
+    return False
+
+
+def create_prediction_snapshot(next_game,team,player,rows,labels,pregame_payload,now=None):
+    now=now if now is not None else pd.Timestamp.now(tz="UTC")
+    if not next_game or not verify_pregame_schedule(
+            pregame_payload,next_game.get("event_id"),team["id"],
+            next_game.get("opponent_id"),next_game.get("date"),now):
+        raise ValueError("Impossible de confirmer que ce match n'a pas commencé (ou que l'horaire est inchangé). Réactualise le calendrier.")
+    by_label={row["Statistique"]:row for row in rows}
+    forecasts={}
+    for stat,label in labels.items():
+        row=by_label.get(label)
+        if row:
+            forecasts[stat]={stage:row.get(col) for stage,col in TRACKING_COLUMNS.items()}
+    return validate_tracking_snapshot({
+        "event_id":next_game["event_id"],"player_id":player["id"],"team_id":team["id"],
+        "opponent_id":next_game["opponent_id"],"saved_at":now.isoformat(),
+        "game_at":next_game["date"],"player":player["name"],"team":team["name"],
+        "opponent":next_game["opponent"],"model":TRACKING_MODEL,"forecasts":forecasts
+    })
+
+
+def tracking_connection(path=None):
+    conn=sqlite3.connect(path or TRACKING_DB,timeout=10)
+    try:
+        conn.execute("""CREATE TABLE IF NOT EXISTS predictions (
+            event_id TEXT NOT NULL, player_id TEXT NOT NULL, snapshot TEXT NOT NULL,
+            result TEXT, source TEXT NOT NULL DEFAULT 'local',
+            PRIMARY KEY (event_id, player_id)
+        )""")
+        conn.commit()
+        return conn
+    except Exception:
+        conn.close()
+        raise
+
+
+def save_tracking_snapshot(snapshot,path=None,source="local"):
+    snap=validate_tracking_snapshot(snapshot)
+    # Premier enregistrement conservé : aucune réécriture après connaissance du résultat.
+    with closing(tracking_connection(path)) as conn,conn:
+        cursor=conn.execute(
+            "INSERT OR IGNORE INTO predictions(event_id,player_id,snapshot,source) VALUES(?,?,?,?)",
+            (snap["event_id"],snap["player_id"],json.dumps(snap,ensure_ascii=False,allow_nan=False),source)
+        )
+        return cursor.rowcount==1
+
+
+def load_tracking_records(path=None):
+    with closing(tracking_connection(path)) as conn:
+        return [{"snapshot":json.loads(raw),"result":json.loads(result) if result else None,"source":source}
+                for raw,result,source in conn.execute(
+                    "SELECT snapshot,result,source FROM predictions ORDER BY rowid DESC")]
+
+
+def save_tracking_result(snapshot,result,path=None):
+    with closing(tracking_connection(path)) as conn, conn:
+        conn.execute("UPDATE predictions SET result=? WHERE event_id=? AND player_id=? AND result IS NULL",
+                     (json.dumps(result,ensure_ascii=False,allow_nan=False),snapshot["event_id"],snapshot["player_id"]))
+
+
+def export_tracking_backup(records):
+    # Les résultats sont inclus pour consultation, mais seront revérifiés après restauration.
+    return json.dumps({"schema":1,"records":records},ensure_ascii=False,indent=2,allow_nan=False)
+
+
+def import_tracking_backup(contents,path=None):
+    if len(contents)>4_000_000:
+        raise ValueError("Sauvegarde trop volumineuse (4 Mo maximum).")
+    payload=json.loads(contents)
+    if not isinstance(payload,dict) or payload.get("schema")!=1 or not isinstance(payload.get("records"),list):
+        raise ValueError("Format de sauvegarde non reconnu.")
+    if len(payload["records"])>5000:
+        raise ValueError("Sauvegarde limitée à 5 000 prédictions.")
+    snapshots=[validate_tracking_snapshot(row.get("snapshot")) for row in payload["records"] if isinstance(row,dict)]
+    if len(snapshots)!=len(payload["records"]):
+        raise ValueError("Entrée de sauvegarde non reconnue.")
+    # Import atomique ; ne jamais écraser une prédiction existante ni faire confiance à un résultat importé.
+    with closing(tracking_connection(path)) as conn,conn:
+        inserted=0
+        for snap in snapshots:
+            cur=conn.execute(
+                "INSERT OR IGNORE INTO predictions(event_id,player_id,snapshot,source) VALUES(?,?,?,'imported')",
+                (snap["event_id"],snap["player_id"],json.dumps(snap,ensure_ascii=False,allow_nan=False))
+            )
+            inserted+=cur.rowcount
+    return inserted,len(snapshots)-inserted
+
+
+def parse_tracking_result(payload,snapshot):
+    """Résultat du match exact, seulement s'il est terminé et joueur explicitement joué/DNP."""
+    if not isinstance(payload,dict):
+        return None
+    header=payload.get("header") or {}
+    event_id=str(header.get("id") or "")
+    if event_id and event_id!=snapshot["event_id"]:
+        return None
+    comps=header.get("competitions") or []
+    if not comps:
+        return None
+    comp=comps[0]
+    comp_id=str(comp.get("id") or "")
+    if not event_id and comp_id and comp_id!=snapshot["event_id"]:
+        return None
+    ids={str(c.get("team",{}).get("id") or c.get("id") or "") for c in comp.get("competitors",[])}
+    if ids and ids!={snapshot["team_id"],snapshot["opponent_id"]}:
+        return None
+    status=(comp.get("status") or {}).get("type") or {}
+    if status.get("name") in {"STATUS_CANCELED","STATUS_CANCELLED"}:
+        return {"status":"cancelled","actuals":{}}
+    if status.get("completed") is not True:
+        return None
+    if status.get("name") in {"STATUS_POSTPONED","STATUS_FORFEIT","STATUS_SUSPENDED"}:
+        return None
+    actuals={};played=False;dnp=False
+    for block in (payload.get("boxscore") or {}).get("players",[]):
+        if str(block.get("team",{}).get("id") or "")!=snapshot["team_id"]:
+            continue
+        for group in block.get("statistics",[]):
+            labels=group.get("labels") or group.get("names") or group.get("keys") or []
+            for athlete in group.get("athletes",[]):
+                if str((athlete.get("athlete") or {}).get("id") or "")!=snapshot["player_id"]:
+                    continue
+                if athlete.get("didNotPlay") is True:
+                    dnp=True
+                    continue
+                values={normalize_team_name(key):v for key,v in zip(labels,athlete.get("stats") or [])}
+                def lookup(*keys):
+                    for key in keys:
+                        val=tracking_number(values.get(normalize_team_name(key)))
+                        if val is not None:
+                            return val
+                    return None
+                minutes=lookup("MIN","minutes")
+                raw_min=values.get("min") or values.get("minutes")
+                if minutes is None and isinstance(raw_min,str) and ":" in raw_min:
+                    try:
+                        mm,ss=raw_min.split(":",1)
+                        minutes=float(mm)+float(ss)/60
+                    except ValueError:
+                        minutes=None
+                stats={"PTS":lookup("PTS","points"),
+                       "REB":lookup("REB","totalRebounds","rebounds"),
+                       "AST":lookup("AST","assists"),
+                       "3PM":lookup("3PM","threePointFieldGoalsMade")}
+                if stats["3PM"] is None:
+                    for key in ("3PT","3P","threePointFieldGoalsMade-threePointFieldGoalsAttempted"):
+                        raw=values.get(normalize_team_name(key))
+                        if isinstance(raw,str):
+                            pair=re.fullmatch(r"\s*(\d+)\s*[-–/]\s*(\d+)\s*",raw)
+                            if pair:
+                                made,attempted=map(int,pair.groups())
+                                if made<=attempted:
+                                    stats["3PM"]=float(made)
+                                break
+                if (minutes is not None and minutes>0) or any(v is not None and v>0 for v in stats.values()):
+                    played=True
+                actuals.update({k:v for k,v in stats.items() if v is not None})
+    if played:
+        # Réévaluer plus tard les feuilles incomplètes ; ne figer que les statistiques nécessaires.
+        if all(stat in actuals for stat in snapshot["forecasts"]):
+            return {"status":"played","actuals":actuals}
+        return None
+    if dnp:
+        return {"status":"dnp","actuals":{}}
+    return None
+
+
+@st.cache_data(ttl=300,show_spinner=False)
+def fetch_tracking_summaries(event_ids):
+    def fetch(event_id):
+        return event_id,fetch_defense_json(f"{BASE_URL}/summary?event={event_id}")
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        return dict(executor.map(fetch,event_ids[:25]))
+
+
+def refresh_tracking_results(records,path=None,offset=0):
+    now=pd.Timestamp.now(tz="UTC")
+    pending=[r for r in records if r["result"] is None and
+             tracking_timestamp(r["snapshot"]["game_at"]) <= now]
+    # Les rencontres récentes d'abord, limite par lot pour préserver la rapidité.
+    pending.sort(key=lambda r:r["snapshot"]["game_at"],reverse=True)
+    all_ids=tuple(dict.fromkeys(r["snapshot"]["event_id"] for r in pending))
+    if not all_ids:
+        return 0
+    start=offset%len(all_ids) if len(all_ids)>25 else 0
+    ids=(all_ids[start:]+all_ids[:start])[:25]
+    payloads=fetch_tracking_summaries(ids)
+    count=0
+    for record in pending:
+        snap=record["snapshot"]
+        result=parse_tracking_result(payloads.get(snap["event_id"]),snap)
+        if result is not None:
+            save_tracking_result(snap,result,path)
+            count+=1
+    return count
+
+
+def tracking_evaluation(records):
+    rows=[]
+    for record in records:
+        result=record.get("result") or {}
+        if result.get("status")!="played":
+            continue
+        snap=record["snapshot"]
+        for stat,stages in snap["forecasts"].items():
+            actual=tracking_number(result.get("actuals",{}).get(stat))
+            if actual is None:
+                continue
+            row={"Joueur":snap["player"],"Adversaire":snap["opponent"],
+                 "Date":snap["game_at"][:10],"Statistique":stat,
+                 "Réel":actual,"Source":record.get("source","local"),
+                 "Modèle":snap["model"]}
+            row.update({s:stages[s] for s in TRACKING_STAGES})
+            for stage in TRACKING_STAGES:
+                row["err_"+stage]=stages[stage]-actual
+            rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def tracking_metrics(evaluation):
+    """MAE / RMSE / biais par statistique, mêmes observations pour toutes les étapes."""
+    summary=[];factors=[]
+    if evaluation.empty:
+        return pd.DataFrame(),pd.DataFrame()
+    for stat,group in evaluation.groupby("Statistique",sort=False):
+        row={"Statistique":stat,"N":len(group)}
+        for stage,title in (("base","MAE base"),("defense","MAE après défense"),
+                            ("confrontations","MAE après confrontations"),("final","MAE finale")):
+            row[title]=round(float(group["err_"+stage].abs().mean()),2)
+        row["RMSE finale"]=round(float((group["err_final"].pow(2).mean())**.5),2)
+        row["Biais final"]=round(float(group["err_final"].mean()),2)
+        row["Gain MAE (base − finale)"]=round(float(group["err_base"].abs().mean()-group["err_final"].abs().mean()),2)
+        summary.append(row)
+        for previous,current,title in (("base","defense","Défense"),("defense","confrontations","Confrontations"),
+                                       ("confrontations","final","Domicile / extérieur")):
+            changed=group.loc[(group[previous]-group[current]).abs()>1e-8]
+            if changed.empty:
+                continue
+            before=changed["err_"+previous].abs().mean()
+            after=changed["err_"+current].abs().mean()
+            factors.append({"Statistique":stat,"Facteur":title,"N ajustées":len(changed),
+                            "MAE avant":round(float(before),2),"MAE après":round(float(after),2),
+                            "Gain MAE":round(float(before-after),2)})
+    return pd.DataFrame(summary),pd.DataFrame(factors)
+
+
 # --------------------------------------------------
 # INTERFACE
 # --------------------------------------------------
@@ -1305,7 +1650,8 @@ page = st.sidebar.radio(
         "Matchs NBA",
         "Équipes NBA",
         "Analyse des joueurs",
-        "Prédictions NBA"
+        "Prédictions NBA",
+        "Suivi des prédictions"
     ]
 )
 
@@ -1905,6 +2251,25 @@ elif page == "Prédictions NBA":
                     column.metric(prediction_labels[stat], "N/D")
 
         st.dataframe(pd.DataFrame(prediction_rows), use_container_width=True, hide_index=True)
+
+        # Enregistrement volontaire du résultat principal, distinct des scénarios de blessures.
+        if next_game and next_game.get("event_id") and next_game.get("opponent_id"):
+            st.caption("Fige les projections actuelles avant le match pour les évaluer ensuite dans « Suivi des prédictions ».")
+            if st.button("💾 Enregistrer cette prédiction",key="tracking_save_prediction"):
+                try:
+                    fresh_schedule=fetch_defense_json(f"{BASE_URL}/teams/{selected_team['id']}/schedule")
+                    snapshot=create_prediction_snapshot(
+                        next_game,selected_team,selected_player,prediction_rows,prediction_labels,fresh_schedule
+                    )
+                    if save_tracking_snapshot(snapshot):
+                        st.success("Prédiction enregistrée. Elle ne sera plus écrasée pour ce joueur et ce match.")
+                    else:
+                        st.info("Une prédiction existe déjà pour ce joueur et ce match. La première version a été conservée.")
+                except (ValueError,sqlite3.Error,OSError) as exc:
+                    st.warning(f"Enregistrement impossible : {exc}")
+        else:
+            st.caption("Enregistrement indisponible : aucun prochain match ESPN identifié.")
+
         st.info(
             "Méthode : moyenne pondérée des 5, 10 et 20 derniers matchs "
             "(50 %, 30 % et 20 %). L'ajustement défensif utilise les matchs ESPN récents "
@@ -1960,6 +2325,116 @@ elif page == "Prédictions NBA":
         hide_index=True
     )
 
+
+
+
+# --------------------------------------------------
+# SUIVI DES PREDICTIONS
+# --------------------------------------------------
+
+elif page == "Suivi des prédictions":
+    st.header("🎯 Suivi des prédictions")
+    st.caption(
+        "Journal des projections figées avant match. Les résultats ESPN sont recherchés à l'ouverture "
+        "de cette rubrique, puis comparés uniquement si le joueur a participé."
+    )
+    st.warning(
+        "Journal commun aux visiteurs de cette application. Le stockage SQLite du serveur peut être "
+        "réinitialisé par Streamlit ; télécharge régulièrement une sauvegarde JSON."
+    )
+    try:
+        records=load_tracking_records()
+        with st.expander("Sauvegarde et restauration",expanded=not records):
+            st.download_button("Télécharger la sauvegarde JSON",
+                data=export_tracking_backup(records),file_name="nba_predictions_backup.json",
+                mime="application/json",key="tracking_backup")
+            uploaded=st.file_uploader("Restaurer une sauvegarde JSON",type=["json"],key="tracking_import_file")
+            if uploaded is not None and st.button("Importer les prédictions",key="tracking_import"):
+                try:
+                    added,duplicates=import_tracking_backup(uploaded.getvalue())
+                    st.success(f"{added} prédiction(s) importée(s), {duplicates} doublon(s) ignoré(s).")
+                    records=load_tracking_records()
+                except (ValueError,TypeError,sqlite3.Error,OSError) as exc:
+                    st.error(f"Import impossible : {exc}")
+            st.caption(
+                "Les prédictions importées sont marquées comme telles ; leur horodatage n'est pas vérifiable "
+                "indépendamment. Les résultats sont récupérés à nouveau auprès d'ESPN."
+            )
+        offset=st.session_state.get("tracking_refresh_offset",0)
+        if st.button("🔄 Actualiser les résultats ESPN",key="tracking_refresh"):
+            fetch_tracking_summaries.clear()
+            offset+=25
+            st.session_state["tracking_refresh_offset"]=offset
+        if records:
+            with st.spinner("Recherche des résultats des matchs terminés..."):
+                refresh_tracking_results(records,offset=offset)
+            records=load_tracking_records()
+        status_labels={"played":"Évalué","dnp":"Non joué (exclu)","cancelled":"Annulé (exclu)"}
+        evaluated=sum((r.get("result") or {}).get("status")=="played" for r in records)
+        excluded=sum((r.get("result") or {}).get("status") in {"dnp","cancelled"} for r in records)
+        cols=st.columns(4)
+        cols[0].metric("Prédictions enregistrées",len(records))
+        cols[1].metric("Matchs-joueurs évalués",evaluated)
+        cols[2].metric("En attente",len(records)-evaluated-excluded)
+        cols[3].metric("Exclus",excluded)
+        if not records:
+            st.info("Commence par sélectionner un joueur dans « Prédictions NBA », puis clique sur « Enregistrer cette prédiction » avant le début du match.")
+        else:
+            journal=[]
+            for record in records:
+                snap=record["snapshot"]
+                result=record.get("result") or {}
+                status=status_labels.get(result.get("status"),
+                    "À venir" if tracking_timestamp(snap["game_at"])>pd.Timestamp.now(tz="UTC") else "En attente ESPN")
+                row={"Joueur":snap["player"],"Équipe":snap["team"],"Adversaire":snap["opponent"],
+                     "Match (UTC)":snap["game_at"][:16].replace("T"," "),
+                     "Enregistré (UTC)":snap["saved_at"][:16].replace("T"," "),
+                     "Statut":status,"Origine":"Import" if record["source"]=="imported" else "Enregistré sur le site"}
+                for stat in TRACKING_STATS:
+                    row[stat+" estimé"]=snap["forecasts"].get(stat,{}).get("final")
+                    row[stat+" réel"]=result.get("actuals",{}).get(stat)
+                journal.append(row)
+            st.subheader("Historique des prédictions")
+            st.dataframe(pd.DataFrame(journal),use_container_width=True,hide_index=True)
+            st.caption("Une ligne par joueur et rencontre ; la première prévision est conservée. Les absences et les résultats non renseignés ne sont jamais comptés comme zéro.")
+
+            include_imports=st.checkbox("Inclure aussi les prédictions restaurées depuis un fichier",value=False,key="tracking_include_imports")
+            selected_records=[r for r in records if include_imports or r["source"]!="imported"]
+            evaluation=tracking_evaluation(selected_records)
+            st.subheader("Précision mesurée")
+            if evaluation.empty:
+                st.info("Aucune prédiction évaluable pour l'instant. Reviens après la fin des matchs enregistrés.")
+            else:
+                versions=sorted(evaluation["Modèle"].unique())
+                selected_model=st.selectbox("Version du modèle",versions,key="tracking_model")
+                evaluation=evaluation.loc[evaluation["Modèle"]==selected_model].copy()
+                metrics,factors=tracking_metrics(evaluation)
+                st.dataframe(metrics,use_container_width=True,hide_index=True)
+                st.caption(
+                    "MAE = erreur absolue moyenne ; RMSE = racine de l'erreur quadratique moyenne ; "
+                    "biais = moyenne prédiction − réel (positif : surestimation). "
+                    "Gain MAE positif = amélioration. Chaque statistique est évaluée dans sa propre unité."
+                )
+                if len(factors):
+                    st.subheader("Contributions des ajustements")
+                    st.dataframe(factors,use_container_width=True,hide_index=True)
+                    st.caption("Comparaison avant/après sur les mêmes observations où l'ajustement a changé le chiffre affiché. Elle ne démontre pas à elle seule une causalité.")
+                else:
+                    st.info("Aucun ajustement différent de la projection précédente sur les prédictions évaluées.")
+                if metrics["N"].min()<30:
+                    st.warning("Échantillon encore limité : les erreurs observées ne prouvent pas la fiabilité future du modèle.")
+                st.subheader("Projection de base / projection ajustée")
+                graph=metrics[["Statistique","MAE base","MAE finale"]].melt(
+                    id_vars="Statistique",var_name="Projection",value_name="MAE")
+                fig=px.bar(graph,x="Statistique",y="MAE",color="Projection",barmode="group",
+                           title="Erreur absolue moyenne par statistique")
+                st.plotly_chart(fig,use_container_width=True)
+                st.download_button("Exporter les résultats détaillés (CSV)",
+                    data=evaluation.to_csv(index=False).encode("utf-8-sig"),
+                    file_name="nba_prediction_evaluation.csv",mime="text/csv",key="tracking_csv")
+        st.caption("Actualisation à l'ouverture ou via le bouton, par lots de 25 rencontres maximum ; les clics parcourent les lots en attente. Aucun processus ne tourne en arrière-plan lorsque le site est fermé.")
+    except (OSError,sqlite3.Error,ValueError) as exc:
+        st.error(f"Journal indisponible : {exc}. Les autres rubriques restent accessibles.")
 
 
 # --------------------------------------------------
