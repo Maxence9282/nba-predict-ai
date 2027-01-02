@@ -2377,6 +2377,8 @@ def calculate_prono_day(day,team_ids,_key):
             if val:
                 val["player_name"]=result["player"]["name"]
                 val["team_name"]=result["team"]["name"]
+                val["player_id"]=str(result["player"]["id"])
+                val["team_id"]=str(result["team"]["id"])
                 val["status"]=result["status"]
                 scored.append(val)
     return {"candidates":scored,"message":"Aucune sélection suffisamment étayée avec une cote ≥ 1,70.",
@@ -2396,6 +2398,281 @@ def describe_prono(selection):
     return f"{sign} {line:g} points (total du match)"
 
 
+
+# --------------------------------------------------
+# PERFORMANCE DU PRONO DU JOUR
+# --------------------------------------------------
+
+PRONO_TRACKING_MODEL = "prono-v1"
+PRONO_STATUS = {"won":"Gagné","lost":"Perdu","void":"Annulé / non joué","pending":"En attente"}
+
+
+def prono_connection():
+    conn=tracking_connection()
+    try:
+        conn.execute("""CREATE TABLE IF NOT EXISTS daily_prono_journal (
+            day TEXT PRIMARY KEY, snapshot TEXT NOT NULL, result TEXT
+        )""")
+        conn.commit()
+        return conn
+    except Exception:
+        conn.close()
+        raise
+
+
+def prono_record(day):
+    with closing(prono_connection()) as conn:
+        row=conn.execute("SELECT snapshot,result FROM daily_prono_journal WHERE day=?",(str(day),)).fetchone()
+    return {"snapshot":json.loads(row[0]),"result":json.loads(row[1]) if row[1] else None} if row else None
+
+
+def load_prono_records():
+    with closing(prono_connection()) as conn:
+        rows=conn.execute("SELECT snapshot,result FROM daily_prono_journal ORDER BY day").fetchall()
+    return [{"snapshot":json.loads(s),"result":json.loads(r) if r else None} for s,r in rows]
+
+
+def freeze_daily_prono(day,choice,now=None):
+    """Un seul choix par journée NBA, figé avant match, même en cas de visites concurrentes."""
+    now=now if now is not None else pd.Timestamp.now(tz="UTC")
+    existing=prono_record(day)
+    if existing is not None:
+        return existing
+    game=choice["game"]
+    at=tracking_timestamp(game["date"])
+    checked=tracking_timestamp(choice["checked_at"])
+    odds=tracking_number(choice["odds"])
+    p=tracking_number(choice["estimate"])
+    if (at is None or checked is None or not checked<=now<at or
+            (now-checked).total_seconds()>43200 or
+            odds is None or odds<ODDS_MIN_PRICE or p is None or not 0<p<1):
+        return None
+    if str(at.tz_convert("America/New_York").date())!=str(day):
+        return None
+    ids={side:str(game[side]["id"]) for side in ("home","away")}
+    if not all(v.isdigit() for v in [str(game["event_id"]),*ids.values()]) or ids["home"]==ids["away"]:
+        return None
+    snap={"day":str(day),"event_id":str(game["event_id"]),"game_at":at.isoformat(),
+          "saved_at":now.isoformat(),"checked_at":checked.isoformat(),
+          "home_id":ids["home"],"away_id":ids["away"],"home":game["home"]["name"],"away":game["away"]["name"],
+          "kind":choice["kind"],"market":choice["market"],"selection":describe_prono(choice),
+          "odds":odds,"estimate":p,"bookmaker":choice["bookmaker"],"region":choice["region"],
+          "line":choice.get("line"),"side":choice.get("side"),"direction":choice.get("direction"),
+          "projected":float(choice["projected"]),"observations":int(choice["observations"]),
+          "hits":int(choice["hits"]),"method":choice["method"],"model":PRONO_TRACKING_MODEL}
+    if choice["kind"]=="player":
+        if str(choice.get("team_id")) not in ids.values() or not str(choice.get("player_id","")).isdigit():
+            return None
+        snap.update(player_id=str(choice["player_id"]),team_id=str(choice["team_id"]),
+                    player_name=choice["player_name"],stat=choice["stat"])
+    with closing(prono_connection()) as conn,conn:
+        conn.execute("INSERT OR IGNORE INTO daily_prono_journal(day,snapshot) VALUES(?,?)",
+                     (str(day),json.dumps(snap,ensure_ascii=False,allow_nan=False)))
+    return prono_record(day)
+
+
+def parse_prono_result(payload,snap):
+    """Résultat ESPN du match et du marché exacts ; aucune donnée absente n'est un zéro."""
+    if not isinstance(payload,dict):
+        return None
+    header=payload.get("header") or {}
+    comps=header.get("competitions") or []
+    if not comps:
+        return None
+    comp=comps[0]
+    event_id=str(header.get("id") or comp.get("id") or "")
+    if event_id!=snap["event_id"] or (comp.get("id") and str(comp["id"])!=event_id):
+        return None
+    competitors=comp.get("competitors") or []
+    ids={str(c.get("team",{}).get("id") or c.get("id") or "") for c in competitors}
+    if ids!={snap["home_id"],snap["away_id"]} or len(competitors)!=2:
+        return None
+    status=(comp.get("status") or {}).get("type") or {}
+    name=status.get("name")
+    if name in {"STATUS_CANCELED","STATUS_CANCELLED"}:
+        return {"status":"void","actual":None,"detail":"Match annulé"}
+    if status.get("completed") is not True or name in {"STATUS_POSTPONED","STATUS_FORFEIT","STATUS_SUSPENDED","STATUS_ABANDONED"}:
+        return None
+    if snap["kind"]=="player":
+        tid=snap["team_id"]
+        player_snap={"event_id":snap["event_id"],"team_id":tid,
+                     "opponent_id":snap["away_id"] if tid==snap["home_id"] else snap["home_id"],
+                     "player_id":snap["player_id"],"forecasts":{snap["stat"]:0}}
+        actuals=parse_tracking_result(payload,player_snap)
+        if actuals is None:
+            return None
+        if actuals["status"]=="dnp":
+            return {"status":"void","actual":None,"detail":"Joueur non entré en jeu"}
+        if actuals["status"]!="played":
+            return None
+        actual=tracking_number(actuals["actuals"].get(snap["stat"]))
+        if actual is None:
+            return None
+        delta=actual-snap["line"]
+        won=delta>0 if snap["direction"]=="over" else delta<0
+        detail=f"{actual:g} {DAILY_LABELS[snap['stat']].lower()}"
+    else:
+        scores={str(c.get("team",{}).get("id") or c.get("id") or ""):tracking_number(c.get("score")) for c in competitors}
+        home,away=scores[snap["home_id"]],scores[snap["away_id"]]
+        if home is None or away is None or home==away or not home.is_integer() or not away.is_integer():
+            return None
+        detail=f"{snap['away']} {away:g} – {home:g} {snap['home']}"
+        if snap["market"]=="totals":
+            actual=home+away
+            delta=actual-snap["line"]
+            won=delta>0 if snap["direction"]=="over" else delta<0
+        else:
+            actual=(home-away) if snap["side"]=="home" else (away-home)
+            delta=actual+(snap["line"] if snap["market"]=="spreads" else 0)
+            won=delta>0
+    return {"status":"void" if delta==0 else "won" if won else "lost",
+            "actual":actual,"detail":detail}
+
+
+def refresh_prono_results(records,offset=0):
+    now=pd.Timestamp.now(tz="UTC")
+    pending=[r for r in records if r["result"] is None and tracking_timestamp(r["snapshot"]["game_at"])<=now]
+    pending.sort(key=lambda r:r["snapshot"]["game_at"],reverse=True)
+    ids=tuple(dict.fromkeys(r["snapshot"]["event_id"] for r in pending))
+    if not ids:
+        return 0
+    start=offset%len(ids) if len(ids)>25 else 0
+    payloads=fetch_tracking_summaries((ids[start:]+ids[:start])[:25])
+    count=0
+    with closing(prono_connection()) as conn,conn:
+        for record in pending:
+            snap=record["snapshot"]
+            result=parse_prono_result(payloads.get(snap["event_id"]),snap)
+            if result is not None:
+                result["checked_at"]=now.isoformat()
+                cur=conn.execute("UPDATE daily_prono_journal SET result=? WHERE day=? AND result IS NULL",
+                                 (json.dumps(result,ensure_ascii=False,allow_nan=False),snap["day"]))
+                count+=cur.rowcount
+    return count
+
+
+def prono_performance(records):
+    """Bilan théorique à une unité fictive par sélection réglée ; exclusions explicites."""
+    rows=[];balance=0.
+    won=lost=void=pending=0;estimates=[];outcomes=[]
+    for record in sorted(records,key=lambda r:r["snapshot"]["day"]):
+        snap=record["snapshot"];res=record["result"] or {}
+        status=res.get("status","pending")
+        pnl=None
+        if status=="won":
+            won+=1;pnl=snap["odds"]-1
+        elif status=="lost":
+            lost+=1;pnl=-1.
+        elif status=="void":
+            void+=1;pnl=0.
+        else:
+            pending+=1
+        if status in ("won","lost"):
+            estimates.append(snap["estimate"]);outcomes.append(int(status=="won"))
+        if pnl is not None:
+            balance+=pnl
+        rows.append({"Journée NBA":snap["day"],"Pronostic":snap["selection"],"Cote relevée":snap["odds"],
+                     "Fréquence estimée (%)":round(snap["estimate"]*100,1),"Bookmaker":snap["bookmaker"],
+                     "Projection":round(snap["projected"],2),"Valeur réelle":res.get("actual"),
+                     "Résultat":res.get("detail",""),"Statut":PRONO_STATUS.get(status,"En attente"),
+                     "Bilan simulé (u)":pnl,"Cumul simulé (u)":balance if pnl is not None else None,
+                     "Enregistré (UTC)":snap["saved_at"],"Modèle":snap["model"]})
+    settled=won+lost
+    return pd.DataFrame(rows),{"total":len(records),"won":won,"lost":lost,"void":void,"pending":pending,
+        "rate":won/settled if settled else None,"net":balance,"yield":balance/settled if settled else None,
+        "mean_estimate":sum(estimates)/settled if settled else None,
+        "brier":sum((p-y)**2 for p,y in zip(estimates,outcomes))/settled if settled else None}
+
+
+def render_frozen_prono(record):
+    snap=record["snapshot"];result=record["result"] or {}
+    now=pd.Timestamp.now(tz="UTC")
+    st.write("**"+snap["selection"]+"**")
+    st.caption(f"{snap['away']} – {snap['home']} · {tracking_timestamp(snap['game_at']).tz_convert('Europe/Paris').strftime('%d/%m %H:%M')} (Paris)")
+    c1,c2=st.columns(2)
+    c1.metric("Cote enregistrée",f"{snap['odds']:.2f}")
+    c2.metric("Fréquence estimée (exploratoire)",f"{snap['estimate']*100:.0f} %")
+    st.caption(f"{snap['bookmaker']} · région {snap['region']} · relevé {tracking_timestamp(snap['checked_at']).tz_convert('Europe/Paris').strftime('%d/%m %H:%M')} (Paris). {snap['hits']}/{snap['observations']} simulations favorables ; {snap['method']}.")
+    if tracking_timestamp(snap["game_at"])<=now:
+        st.info("Match commencé ou terminé · "+PRONO_STATUS.get(result.get("status","pending"),"En attente"))
+    elif (now-tracking_timestamp(snap["checked_at"])).total_seconds()>43200:
+        st.warning("Cote archivée (plus de 12 h) : ce n'est pas une cote actuelle.")
+    else:
+        st.caption("Pronostic enregistré avant match : la sélection du jour ne sera pas remplacée.")
+    if snap["kind"]=="player":
+        st.caption(f"Projection conditionnelle à la participation : {snap['projected']:.1f}.")
+    st.caption("Estimation non calibrée. Cote historique, susceptible d'avoir changé ; disponibilité locale non garantie.")
+
+
+def render_prono_performance():
+    st.header("📈 Performance de l’IA")
+    st.caption("Historique du premier prono enregistré pour chaque journée NBA. Résultats ESPN, sans requête de cotes supplémentaire.")
+    try:
+        records=load_prono_records()
+        offset=st.session_state.get("prono_refresh_offset",0)
+        if st.button("🔄 Vérifier les résultats ESPN",key="prono_result_refresh"):
+            fetch_tracking_summaries.clear()
+            offset+=25
+            st.session_state["prono_refresh_offset"]=offset
+        if records:
+            with st.spinner("Vérification des rencontres terminées..."):
+                refresh_prono_results(records,offset)
+            records=load_prono_records()
+        if not records:
+            st.info("Aucun pronostic enregistré. Ouvre l’accueil avant le début d’un match : le premier prono admissible du jour sera ajouté automatiquement.")
+            return
+        period=st.radio("Période",["7 jours","30 jours","Depuis le lancement"],index=2,horizontal=True,key="prono_perf_period")
+        today=pd.Timestamp.now(tz="America/New_York").date()
+        if period!="Depuis le lancement":
+            cutoff=today-timedelta(days=6 if period=="7 jours" else 29)
+            selected=[r for r in records if r["snapshot"]["day"]>=cutoff.isoformat()]
+        else:
+            selected=records
+        table,metrics=prono_performance(selected)
+        def percent(n):
+            return "—" if n is None else f"{100*n:.1f} %"
+        c=st.columns(4)
+        c[0].metric("Pronostics",metrics["total"])
+        c[1].metric("Gagnés",metrics["won"])
+        c[2].metric("Perdus",metrics["lost"])
+        c[3].metric("Réussite",percent(metrics["rate"]))
+        c=st.columns(3)
+        c[0].metric("En attente",metrics["pending"])
+        c[1].metric("Annulés / non joués",metrics["void"])
+        c[2].metric("Bilan fictif",f"{metrics['net']:+.2f} u" if metrics["won"]+metrics["lost"] else "—")
+        st.caption("Simulation uniquement : une unité fictive par pronostic gagné ou perdu ; annulés et joueurs non entrés exclus du taux et rendement. Les règles réelles des bookmakers peuvent différer.")
+        if table.empty:
+            st.info("Aucun pronostic sur cette période.")
+        else:
+            st.subheader("Évolution du bilan simulé")
+            settled=table[table["Cumul simulé (u)"].notna()]
+            if len(settled):
+                graph=settled[["Journée NBA","Cumul simulé (u)"]].copy()
+                fig=px.line(graph,x="Journée NBA",y="Cumul simulé (u)",markers=True)
+                fig.add_hline(y=0,line_dash="dash")
+                st.plotly_chart(fig,use_container_width=True)
+            else:
+                st.info("Le graphique apparaîtra une fois le premier résultat vérifié.")
+            st.subheader("Estimation et résultats")
+            c=st.columns(3)
+            c[0].metric("Fréquence moyenne estimée",percent(metrics["mean_estimate"]))
+            c[1].metric("Réussite observée",percent(metrics["rate"]))
+            c[2].metric("Rendement fictif",percent(metrics["yield"]))
+            st.caption("Comparaison uniquement sur les pronostics gagnés ou perdus. Une fréquence historique n’est pas une probabilité validée ; les résultats passés ne garantissent pas les résultats futurs.")
+            if metrics["won"]+metrics["lost"]<30:
+                st.warning("Échantillon limité : il est trop tôt pour conclure à la fiabilité du modèle.")
+            st.subheader("Historique des pronostics")
+            st.dataframe(table.sort_values("Journée NBA",ascending=False),use_container_width=True,hide_index=True)
+        all_table,_=prono_performance(records)
+        st.download_button("Exporter tout l’historique (CSV)",all_table.to_csv(index=False).encode("utf-8-sig"),
+                          file_name="nba_prono_historique.csv",mime="text/csv",key="prono_history_csv")
+        st.download_button("Télécharger une archive JSON",json.dumps({"schema":1,"records":records},ensure_ascii=False,indent=2,allow_nan=False),
+                           file_name="nba_prono_archive.json",mime="application/json",key="prono_history_json")
+        st.caption("Vérification à l’ouverture ou sur demande, par lots de 25 rencontres. Aucun travail en arrière-plan quand le site est fermé. Le stockage SQLite local peut être réinitialisé par l’hébergeur ; conserve régulièrement une archive. L’archive est un export, pas un mécanisme de restauration automatique.")
+    except (OSError,sqlite3.Error,ValueError,TypeError,KeyError,AttributeError,IndexError):
+        st.error("Le journal du prono est momentanément indisponible. Les autres rubriques restent accessibles.")
+
+
 def render_prono_card(teams):
     # Compatible avec les versions Streamlit acceptant un conteneur bordé.
     try:
@@ -2404,34 +2681,31 @@ def render_prono_card(teams):
         container=st.container()
     with container:
         st.subheader("🎯 Le prono du jour")
-        key=read_odds_key()
-        if not key:
-            st.info("Clé ODDS_API_KEY absente. Ajoute-la dans les Secrets Streamlit.")
-            return
-        if not teams:
-            st.info("Aucune donnée d'équipe disponible.")
-            return
         try:
             day=pd.Timestamp.now(tz="America/New_York").date()
+            existing=prono_record(day)
+            if existing is not None:
+                refresh_prono_results([existing])
+                render_frozen_prono(prono_record(day))
+                return
+            key=read_odds_key()
+            if not key:
+                st.info("Clé ODDS_API_KEY absente. Ajoute-la dans les Secrets Streamlit.")
+                return
+            if not teams:
+                st.info("Aucune donnée d'équipe disponible.")
+                return
             with st.spinner("Analyse des cotes et des statistiques NBA du jour..."):
                 data=calculate_prono_day(day,tuple(sorted(str(t["id"]) for t in teams)),key)
             choice=choose_daily_prono(data["candidates"])
             if not choice:
                 st.info(data["message"])
             else:
-                st.write("**"+describe_prono(choice)+"**")
-                st.caption(daily_match_label(choice["game"])+" (heure de Paris)")
-                c1,c2=st.columns(2)
-                c1.metric("Cote relevée",f"{choice['odds']:.2f}")
-                c2.metric("Fréquence estimée (exploratoire)",f"{choice['estimate']*100:.0f} %")
-                st.caption(
-                    f"{choice['bookmaker']} · région {choice['region']} · "
-                    f"relevé {tracking_timestamp(choice['checked_at']).tz_convert('Europe/Paris').strftime('%d/%m %H:%M')} (Paris). "
-                    f"{choice['hits']}/{choice['observations']} simulations favorables ; {choice['method']}."
-                )
-                st.caption("Ce chiffre n'est pas une probabilité calibrée. La cote peut avoir changé et sa disponibilité locale n'est pas garantie. ")
-                if choice["kind"]=="player":
-                    st.caption("Projection conditionnelle à la participation du joueur : "+f"{choice['projected']:.1f}.")
+                record=freeze_daily_prono(day,choice)
+                if record is None:
+                    st.info("Aucun pronostic enregistrable avant le début du match.")
+                else:
+                    render_frozen_prono(record)
             remaining=data.get("remaining")
             if remaining is not None:
                 st.caption(f"Crédits API restants lors du dernier relevé : {remaining}.")
@@ -2454,11 +2728,12 @@ page = st.sidebar.radio(
     [
         "Accueil",
         "Matchs NBA",
-        "Équipes NBA",
+        "Classement général",
         "Analyse des joueurs",
         "Prédictions NBA",
         "Prédictions du jour",
-        "Suivi des prédictions"
+        "Suivi des prédictions",
+        "Performance de l’IA"
     ]
 )
 
@@ -2560,7 +2835,7 @@ elif page == "Matchs NBA":
 # CLASSEMENT GENERAL NBA
 # --------------------------------------------------
 
-elif page == "Équipes NBA":
+elif page == "Classement général":
 
     st.header("🏆 Classement général NBA")
 
@@ -3347,6 +3622,10 @@ elif page == "Suivi des prédictions":
 # --------------------------------------------------
 # ANALYSE DES JOUEURS
 # --------------------------------------------------
+
+elif page == "Performance de l’IA":
+    render_prono_performance()
+
 
 elif page == "Analyse des joueurs":
 
