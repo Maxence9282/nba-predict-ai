@@ -2727,7 +2727,6 @@ page = st.sidebar.radio(
     "Choisir une section",
     [
         "Accueil",
-        "Matchs NBA",
         "Classement général",
         "Analyse des joueurs",
         "Prédictions NBA",
@@ -2759,7 +2758,19 @@ if page == "Accueil":
     teams = get_nba_teams()
     render_prono_card(teams)
 
-    games = get_nba_games()
+    st.subheader("📅 Matchs NBA")
+    selected_date = st.date_input(
+        "Date des matchs NBA",
+        value=pd.Timestamp.now(tz="America/New_York").date(),
+        format="DD/MM/YYYY",
+        key="home_games_date"
+    )
+    st.caption("Date officielle de la journée NBA (heure de New York). Le prono du jour reste indépendant de cette sélection.")
+
+    if st.button("🔄 Actualiser les matchs", key="home_games_refresh"):
+        get_nba_games.clear()
+
+    games = get_nba_games(selected_date)
 
     col1, col2 = st.columns(2)
 
@@ -2769,66 +2780,18 @@ if page == "Accueil":
     with col2:
         st.metric("Équipes NBA disponibles", len(teams))
 
-    st.subheader("Matchs NBA")
-
-    if not games.empty:
-        st.dataframe(
-            games,
-            use_container_width=True,
-            hide_index=True
-        )
-    else:
-        st.warning("Impossible de récupérer les matchs pour le moment.")
-
-
-# --------------------------------------------------
-# MATCHS NBA
-# --------------------------------------------------
-
-elif page == "Matchs NBA":
-
-    st.header("📅 Matchs NBA")
-
-    st.write("Choisis la date des matchs à consulter.")
-
-    selected_date = st.date_input(
-        "Date des matchs NBA",
-        value=date.today(),
-        format="DD/MM/YYYY"
-    )
-
-    if st.button("Actualiser les matchs"):
-        get_nba_games.clear()
-
-    games = get_nba_games(selected_date)
-
     if not games.empty:
         st.success(
             f"{len(games)} match(s) trouvé(s) "
             f"pour le {selected_date.strftime('%d/%m/%Y')}."
         )
-
         st.dataframe(
             games,
             use_container_width=True,
             hide_index=True
         )
-
     else:
-        st.info(
-            "Aucun match trouvé pour cette date. "
-            "Essaie une autre journée."
-        )
-
-
-# --------------------------------------------------
-# ÉQUIPES NBA
-# --------------------------------------------------
-
-
-# --------------------------------------------------
-# CLASSEMENT NBA
-# --------------------------------------------------
+        st.info("Aucun match trouvé pour cette date ou données momentanément indisponibles.")
 
 
 # --------------------------------------------------
