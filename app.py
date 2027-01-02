@@ -382,6 +382,7 @@ def get_player_gamelog(player_id, include_opponent_details=False):
                         opponent_info = {**opponent_info, **nested}
                     rows[-1].update({
                         "_event_id": event_id,
+                        "_venue": parse_player_venue(metadata, game),
                         "_opponent_id": str(opponent_info.get("id") or ""),
                         "_opponent_aliases": tuple(
                             str(opponent_info[key])
@@ -473,10 +474,13 @@ def get_team_next_game(team_id):
                                 "abbreviation")
                     if opponent.get(key)
                 ),
-                "home_away": next(
-                    (c.get("homeAway", "") for c in competitors
-                     if str(c.get("team", {}).get("id", "")) == selected_id),
-                    ""
+                "home_away": (
+                    "neutral" if is_neutral_site(event, competition) else
+                    next(
+                        (normalize_venue(c.get("homeAway")) for c in competitors
+                         if str(c.get("team", {}).get("id", "")) == selected_id),
+                        ""
+                    )
                 ),
                 "event_name": event.get("name", "")
             })
@@ -735,6 +739,129 @@ def adjust_projection_for_head_to_head(base, defense_adjusted, confrontations, s
     return defense_adjusted * factor, f"{(factor - 1)*100:+.1f} % ({len(values)} matchs)"
 
 
+
+# --------------------------------------------------
+# ANALYSE DOMICILE / EXTERIEUR
+# --------------------------------------------------
+
+def normalize_venue(value):
+    """Normalise uniquement les valeurs explicites du lieu de jeu."""
+    raw = str(value or "").strip().casefold().rstrip(".")
+    return {
+        "home": "home", "vs": "home", "v": "home", "domicile": "home",
+        "away": "away", "@": "away", "at": "away", "exterieur": "away",
+        "extérieur": "away", "neutral": "neutral", "neutral site": "neutral"
+    }.get(raw, "")
+
+
+def is_neutral_site(*objects):
+    return any(
+        str(obj.get("neutralSite", "")).strip().lower() in {"true", "1"}
+        for obj in objects if isinstance(obj, dict)
+    )
+
+
+def parse_player_venue(metadata, game):
+    """Lieu du point de vue du joueur, sans déductions à partir du nom adverse."""
+    if is_neutral_site(metadata, game):
+        return "neutral"
+    reported = {
+        normalize_venue(obj.get(key))
+        for obj in (metadata, game) if isinstance(obj, dict)
+        for key in ("homeAway", "atVs")
+    } - {""}
+    if "neutral" in reported:
+        return "neutral"
+    if len(reported) > 1:
+        return "conflict"
+    return next(iter(reported), "")
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def get_team_venue_lookup(team_id):
+    """Secours : calendrier ESPN de l'équipe actuelle, indexé par match."""
+    data = get_json(f"{BASE_URL}/teams/{team_id}/schedule")
+    result = {}
+    for event in data.get("events", []):
+        event_id = str(event.get("id") or "")
+        if not event_id:
+            continue
+        competitions = event.get("competitions", [])
+        if not competitions:
+            continue
+        competition = competitions[0]
+        competitors = competition.get("competitors", [])
+        own = [c for c in competitors if str(c.get("team", {}).get("id") or "") == str(team_id)]
+        other = [c for c in competitors if str(c.get("team", {}).get("id") or "") and
+                 str(c.get("team", {}).get("id")) != str(team_id)]
+        if len(own) != 1 or len(other) != 1:
+            continue
+        opponent = other[0]["team"]
+        result[event_id] = (
+            str(opponent.get("id") or ""),
+            "neutral" if is_neutral_site(event, competition) else normalize_venue(own[0].get("homeAway"))
+        )
+    return result
+
+
+def fill_missing_venues(frame, lookup):
+    """Ne reprend le calendrier d'équipe que si l'adversaire et le match concordent."""
+    frame = frame.copy()
+    for idx, row in frame.iterrows():
+        if row.get("_venue") != "":
+            continue
+        record = lookup.get(str(row.get("_event_id") or ""))
+        opponent_id = str(row.get("_opponent_id") or "")
+        if record and opponent_id and opponent_id == record[0]:
+            frame.at[idx, "_venue"] = record[1]
+    return frame
+
+
+def get_venue_splits(frame, limit=10):
+    """Jusqu'à 10 matchs joués de chaque côté, hors terrain neutre et lieu inconnu."""
+    empty = frame.iloc[0:0].copy()
+    if frame.empty or "_venue" not in frame or "Date" not in frame:
+        return {"home": empty, "away": empty}, 0, 0
+    played = frame.copy()
+    played["_played_at"] = played["Date"].apply(
+        lambda value: pd.to_datetime(value, utc=True, errors="coerce")
+    )
+    stat_cols = [col for col in ("PTS", "REB", "AST", "3PM") if col in played]
+    if not stat_cols:
+        return {"home": empty, "away": empty}, 0, 0
+    valid = played["_played_at"].notna() & (played["_played_at"] < pd.Timestamp.now(tz="UTC"))
+    valid &= played[stat_cols].notna().any(axis=1)
+    if "MIN" in played:
+        valid &= played["MIN"].isna() | played["MIN"].gt(0) | played[stat_cols].fillna(0).gt(0).any(axis=1)
+    played = played.loc[valid].sort_values("_played_at", ascending=False)
+    splits = {
+        venue: played.loc[played["_venue"].eq(venue)].head(limit).reset_index(drop=True)
+        for venue in ("home", "away")
+    }
+    unknown = int((~played["_venue"].isin(["home", "away", "neutral"])).sum())
+    neutral = int(played["_venue"].eq("neutral").sum())
+    return splits, unknown, neutral
+
+
+def adjust_projection_for_venue(previous, splits, stat, venue):
+    """Signal descriptif : 25 % de l'écart relatif au milieu des deux moyennes.
+    Minimum 5 valeurs de chaque côté, plafonné à ±5 %.
+    """
+    if venue not in ("home", "away"):
+        return previous, "Lieu inconnu ou terrain neutre"
+    home = splits["home"][stat].dropna() if stat in splits["home"] else pd.Series(dtype=float)
+    away = splits["away"][stat].dropna() if stat in splits["away"] else pd.Series(dtype=float)
+    if len(home) < 5 or len(away) < 5:
+        return previous, "Historique insuffisant (5 + 5 requis)"
+    home_mean, away_mean = float(home.mean()), float(away.mean())
+    midpoint = (home_mean + away_mean) / 2
+    if midpoint <= 0:
+        return previous, "Moyennes nulles : pas d'ajustement"
+    location_mean = home_mean if venue == "home" else away_mean
+    factor = max(0.95, min(1.05, 1 + 0.25 * (location_mean / midpoint - 1)))
+    return previous * factor, f"{(factor - 1)*100:+.1f} % ({len(home)} D / {len(away)} E)"
+
+
 # --------------------------------------------------
 # INTERFACE
 # --------------------------------------------------
@@ -982,7 +1109,8 @@ elif page == "Prédictions NBA":
         home_away_text = (
             "à domicile" if next_game["home_away"] == "home"
             else "à l'extérieur" if next_game["home_away"] == "away"
-            else ""
+            else "sur terrain neutre" if next_game["home_away"] == "neutral"
+            else "(lieu non renseigné)"
         )
         st.success(
             f"Prochain match détecté : **{selected_team_name} contre "
@@ -1102,6 +1230,69 @@ elif page == "Prédictions NBA":
             "inclure certaines de ces confrontations."
         )
 
+    # Analyse du lieu : indépendante des statistiques défensives NBA Stats.
+    if player_stats["_venue"].eq("").any():
+        player_stats = fill_missing_venues(
+            player_stats, get_team_venue_lookup(selected_team["id"])
+        )
+    venue_splits, unknown_venues, neutral_games = get_venue_splits(player_stats)
+    next_venue = next_game.get("home_away", "") if next_game else ""
+    venue_labels = {"home": "Domicile", "away": "Extérieur", "neutral": "Terrain neutre"}
+
+    st.subheader("🏠 Performances à domicile / à l'extérieur")
+    st.write(f"**Lieu du prochain match : {venue_labels.get(next_venue, 'Non renseigné')}**")
+    col_home, col_away = st.columns(2)
+    col_home.metric("Matchs à domicile analysés", len(venue_splits["home"]))
+    col_away.metric("Matchs à l'extérieur analysés", len(venue_splits["away"]))
+    if not len(venue_splits["home"]) and not len(venue_splits["away"]):
+        st.info("Aucun lieu exploitable dans les données ESPN disponibles. Pas d'ajustement lié au lieu.")
+    else:
+        venue_rows = []
+        for stat in prediction_stats:
+            home = venue_splits["home"][stat].dropna()
+            away = venue_splits["away"][stat].dropna()
+            hm = float(home.mean()) if len(home) else None
+            am = float(away.mean()) if len(away) else None
+            venue_rows.append({
+                "Statistique": prediction_labels[stat],
+                "Moyenne domicile": round(hm, 1) if hm is not None else None,
+                "Moyenne extérieur": round(am, 1) if am is not None else None,
+                "Écart D - E": round(hm-am, 1) if hm is not None and am is not None else None,
+                "Écart-type domicile": round(float(home.std(ddof=1)), 1) if len(home) >= 2 else None,
+                "Écart-type extérieur": round(float(away.std(ddof=1)), 1) if len(away) >= 2 else None,
+                "Matchs D": len(home),
+                "Matchs E": len(away)
+            })
+        st.dataframe(pd.DataFrame(venue_rows), use_container_width=True, hide_index=True)
+        venue_stat = st.selectbox(
+            "Statistique à comparer par lieu", prediction_stats,
+            format_func=lambda value: prediction_labels[value], key="venue_chart_stat"
+        )
+        chart_rows = []
+        for venue in ("home", "away"):
+            values = venue_splits[venue][venue_stat].dropna()
+            if len(values):
+                chart_rows.append({
+                    "Lieu": venue_labels[venue], "Moyenne": float(values.mean()),
+                    "Matchs": len(values)
+                })
+        if chart_rows:
+            fig_venue = px.bar(
+                pd.DataFrame(chart_rows), x="Lieu", y="Moyenne", color="Lieu",
+                color_discrete_map={"Domicile": "#2563eb", "Extérieur": "#f59e0b"},
+                hover_data=["Matchs"], title=prediction_labels[venue_stat] + " par lieu"
+            )
+            fig_venue.update_layout(showlegend=False)
+            st.plotly_chart(fig_venue, use_container_width=True)
+        else:
+            st.info("Aucune valeur renseignée pour cette statistique.")
+        st.caption("Écart-type : plus il est faible, moins les performances varient en valeur absolue.")
+    st.caption(
+        "Comparaison des 10 derniers matchs joués disponibles pour chaque lieu. "
+        f"Matchs exclus sur l'historique reçu : {unknown_venues} lieu(x) inconnu(s) ou contradictoire(s), "
+        f"{neutral_games} terrain(s) neutre(s). Les valeurs manquantes ne valent pas zéro."
+    )
+
     defense_profile = None
     league_averages = None
     if opponent_name:
@@ -1135,17 +1326,22 @@ elif page == "Prédictions NBA":
         adjusted_estimate, defense_note = adjust_projection_for_defense(
             base_estimate, stat, defense_profile, league_averages
         )
-        final_estimate, h2h_note = adjust_projection_for_head_to_head(
+        h2h_estimate, h2h_note = adjust_projection_for_head_to_head(
             base_estimate, adjusted_estimate, confrontations, stat
+        )
+        final_estimate, venue_note = adjust_projection_for_venue(
+            h2h_estimate, venue_splits, stat, next_venue
         )
         prediction_rows.append({
             "Statistique": prediction_labels[stat],
             "Projection de base": round(base_estimate, 1),
             "Après défense": round(adjusted_estimate, 1),
+            "Après confrontations": round(h2h_estimate, 1),
             "Projection ajustée": round(final_estimate, 1),
             "Indice de stabilité /100": stability,
             "Impact défensif": defense_note,
-            "Impact confrontations": h2h_note
+            "Impact confrontations": h2h_note,
+            "Impact domicile / extérieur": venue_note
         })
 
     if prediction_rows:
@@ -1173,6 +1369,9 @@ elif page == "Prédictions NBA":
             "à ±10 %. Le signal des confrontations applique ensuite 20 % de "
             "l'écart relatif entre leur moyenne et la projection de base, "
             "limité à ±5 %, uniquement avec au moins 3 valeurs renseignées. "
+            "Le lieu applique ensuite 25 % de l'écart relatif de la moyenne du lieu "
+            "par rapport à la moyenne des deux lieux, limité à ±5 %, avec au moins "
+            "5 valeurs renseignées de chaque côté. Les ajustements sont multiplicatifs. "
             "Ces réglages sont heuristiques et non validés sur des saisons historiques. "
             "L'indice de stabilité est descriptif et ne représente pas "
             "une probabilité de réussite."
@@ -1211,8 +1410,10 @@ elif page == "Prédictions NBA":
         st.info("Aucune donnée disponible pour cette statistique.")
 
     st.subheader("Historique récent du joueur")
+    recent_display = player_stats[["Date", "Adversaire", "PTS", "REB", "AST", "MIN", "3PM", "3PA"]].head(20).copy()
+    recent_display.insert(2, "Lieu", player_stats["_venue"].head(20).map(venue_labels).fillna("Non renseigné"))
     st.dataframe(
-        player_stats[["Date", "Adversaire", "PTS", "REB", "AST", "MIN", "3PM", "3PA"]].head(20),
+        recent_display,
         use_container_width=True,
         hide_index=True
     )
