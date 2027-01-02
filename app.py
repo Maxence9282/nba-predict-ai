@@ -6,6 +6,7 @@ import re
 import unicodedata
 import plotly.express as px
 from datetime import date
+from concurrent.futures import ThreadPoolExecutor
 
 # --------------------------------------------------
 # CONFIGURATION
@@ -862,6 +863,216 @@ def adjust_projection_for_venue(previous, splits, stat, venue):
     return previous * factor, f"{(factor - 1)*100:+.1f} % ({len(home)} D / {len(away)} E)"
 
 
+
+# --------------------------------------------------
+# BLESSURES ET ABSENCES
+# --------------------------------------------------
+
+def injury_text(value):
+    if isinstance(value, dict):
+        return str(value.get("description") or value.get("name") or value.get("abbreviation") or "")
+    return str(value or "")
+
+
+def normalize_injury_status(value):
+    """Statut actuel communiqué par la source, pas un pronostic médical."""
+    status = re.sub(r"[^a-z0-9]+", " ", injury_text(value).casefold()).strip()
+    if status in {"out", "o", "inactive", "injured reserve", "ir", "suspended",
+                  "out for season", "out for the season"}:
+        return "out"
+    if status in {"doubtful", "d"}:
+        return "doubtful"
+    if status in {"questionable", "q", "day to day", "dtd", "game time decision", "gtd"}:
+        return "questionable"
+    if status in {"probable", "p"}:
+        return "probable"
+    if status in {"available", "active", "healthy"}:
+        return "available"
+    return "unknown"
+
+
+INJURY_LABELS = {
+    "out": "Absent (statut actuel)",
+    "doubtful": "Très incertain",
+    "questionable": "Incertain",
+    "probable": "Probable",
+    "available": "Disponible selon ESPN",
+    "unknown": "Statut indéterminé",
+    "unlisted": "Non signalé chez ESPN"
+}
+
+
+def parse_injury_report(data):
+    """Analyse les groupes identifiés par équipe ; distingue absence de données et liste vide."""
+    if not isinstance(data, dict) or not isinstance(data.get("injuries"), list):
+        return None
+    groups = {}
+    any_valid_group = False
+    for group in data["injuries"]:
+        if not isinstance(group, dict) or not isinstance(group.get("injuries"), list):
+            continue
+        team = group.get("team") or {}
+        if not isinstance(team, dict):
+            team = {}
+        team_id = str(team.get("id") or group.get("id") or "").strip()
+        if not team_id:
+            continue
+        any_valid_group = True
+        rows = groups.setdefault(team_id, [])
+        for item in group["injuries"]:
+            if not isinstance(item, dict):
+                continue
+            athlete = item.get("athlete") or {}
+            if not isinstance(athlete, dict):
+                continue
+            player_id = str(athlete.get("id") or "").strip()
+            name = athlete.get("displayName") or athlete.get("fullName") or athlete.get("shortName")
+            if not player_id and not name:
+                continue
+            raw_status = injury_text(item.get("status")) or injury_text(item.get("type"))
+            details = item.get("details") or {}
+            if not isinstance(details, dict):
+                details = {}
+            reason = (
+                details.get("type") or item.get("shortComment")
+                or details.get("detail") or item.get("longComment") or ""
+            )
+            timestamp = pd.to_datetime(item.get("date"), utc=True, errors="coerce")
+            rows.append({
+                "player_id": player_id, "name": name or f"Joueur {player_id}",
+                "status": normalize_injury_status(raw_status),
+                "raw_status": raw_status or "Non renseigné",
+                "reason": injury_text(reason) or "Non précisé",
+                "date": timestamp
+            })
+    if data["injuries"] and not any_valid_group:
+        return None
+    # Dédupliquer par joueur ; priorité à la date la plus récente, statut
+    # indéterminé si des entrées contemporaines sont contradictoires.
+    for team_id, rows in groups.items():
+        by_player = {}
+        for row in rows:
+            key = row["player_id"] or normalize_team_name(row["name"])
+            prev = by_player.get(key)
+            if prev is None:
+                by_player[key] = row
+                continue
+            a,b = row["date"],prev["date"]
+            if pd.notna(a) and (pd.isna(b) or a>b):
+                by_player[key] = row
+            elif (pd.isna(a) and pd.isna(b) or a==b) and row["status"]!=prev["status"]:
+                by_player[key] = {**prev, "status":"unknown", "raw_status":"Statuts contradictoires"}
+        groups[team_id] = list(by_player.values())
+    return groups
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def get_nba_injury_report():
+    payload = get_json(f"{BASE_URL}/injuries")
+    return parse_injury_report(payload), pd.Timestamp.now(tz="UTC")
+
+
+def find_player_injury(rows, player):
+    for row in rows:
+        if row["player_id"] and row["player_id"] == str(player["id"]):
+            return row
+    # Ne pas faire correspondre deux identifiants contradictoires.
+    possible = [row for row in rows if not row["player_id"] and
+                normalize_team_name(row["name"]) == normalize_team_name(player["name"])]
+    return possible[0] if len(possible)==1 else None
+
+
+def injury_table(rows):
+    order = {"out":0, "doubtful":1, "questionable":2, "probable":3, "unknown":4, "available":5}
+    return pd.DataFrame([
+        {"Joueur":row["name"], "Statut":INJURY_LABELS[row["status"]],
+         "Libellé ESPN":row["raw_status"], "Motif signalé":row["reason"],
+         "Date source":row["date"].strftime("%d/%m/%Y") if pd.notna(row["date"]) else "N/D"}
+        for row in sorted(rows,key=lambda row:(order.get(row["status"],9),row["name"]))
+    ])
+
+
+def parse_boxscore_participation(payload, team_id):
+    """Se limite aux joueurs explicitement renseignés dans le boxscore de l'équipe."""
+    result = {}
+    if not isinstance(payload, dict):
+        return result
+    competitions = payload.get("header",{}).get("competitions",[])
+    if competitions and competitions[0].get("status",{}).get("type",{}).get("completed") is False:
+        return result
+    for block in payload.get("boxscore",{}).get("players",[]):
+        if str(block.get("team",{}).get("id") or "") != str(team_id):
+            continue
+        for group in block.get("statistics",[]):
+            labels = group.get("labels") or group.get("names") or group.get("keys") or []
+            minute_idx = next((i for i,k in enumerate(labels) if str(k).casefold() in {"min","minutes"}),None)
+            for item in group.get("athletes",[]):
+                athlete = item.get("athlete") or {}
+                pid = str(athlete.get("id") or "")
+                if not pid:
+                    continue
+                if item.get("didNotPlay") is True:
+                    if pid not in result:
+                        result[pid] = ("absent", None)
+                    continue
+                values = item.get("stats") or []
+                if minute_idx is None or minute_idx >= len(values):
+                    continue
+                value = str(values[minute_idx]).strip()
+                if ":" in value:
+                    try:
+                        m,sec = value.split(":",1)
+                        minutes = float(m)+float(sec)/60
+                    except ValueError:
+                        minutes = None
+                else:
+                    minutes = number_value(value)
+                if minutes is not None and 0<minutes<=70:
+                    result[pid] = ("played", minutes)
+    return result
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_recent_boxscores(team_id, event_ids):
+    """Requêtes bornées, parallèles ; aucune absence n'est déduite d'un joueur non listé."""
+    def fetch(event_id):
+        return parse_boxscore_participation(get_json(f"{BASE_URL}/summary?event={event_id}"),team_id)
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        return list(executor.map(fetch,event_ids[:12]))
+
+
+def get_recent_played_event_ids(frame, limit=12):
+    if frame.empty or "_event_id" not in frame or "MIN" not in frame:
+        return ()
+    dates=frame["Date"].apply(lambda value:pd.to_datetime(value,utc=True,errors="coerce"))
+    eligible=frame.loc[dates.notna() & dates.lt(pd.Timestamp.now(tz="UTC")) & frame["MIN"].gt(0)].copy()
+    eligible["_parsed_date"]=dates.loc[eligible.index]
+    eligible=eligible.sort_values("_parsed_date",ascending=False)
+    return tuple(dict.fromkeys(str(v) for v in eligible["_event_id"] if str(v).isdigit()))[:limit]
+
+
+def teammate_minutes_signal(boxscores, player_id, teammate_id):
+    with_player,without_player=[],[]
+    for game in boxscores:
+        target=game.get(str(player_id))
+        teammate=game.get(str(teammate_id))
+        if not target or target[0]!="played" or not teammate:
+            continue
+        if teammate[0]=="played":
+            with_player.append(target[1])
+        elif teammate[0]=="absent":
+            without_player.append(target[1])
+    with_mean=sum(with_player)/len(with_player) if with_player else None
+    without_mean=sum(without_player)/len(without_player) if without_player else None
+    factor=None
+    if len(with_player)>=3 and len(without_player)>=3:
+        pooled=(sum(with_player)+sum(without_player))/(len(with_player)+len(without_player))
+        if pooled>0:
+            factor=max(.95,min(1.05,1+.25*(without_mean/pooled-1)))
+    return {"with_n":len(with_player),"without_n":len(without_player),
+            "with_mean":with_mean,"without_mean":without_mean,"factor":factor}
+
+
 # --------------------------------------------------
 # INTERFACE
 # --------------------------------------------------
@@ -1125,6 +1336,54 @@ elif page == "Prédictions NBA":
             "sans ajustement défensif."
         )
 
+    st.subheader("🩹 Blessures et absences")
+    if st.button("Actualiser les blessures", key="refresh_injuries"):
+        get_nba_injury_report.clear()
+    injury_groups, injury_checked_at = get_nba_injury_report()
+    player_injury = None
+    own_injuries = []
+    teammate_options = []
+    if injury_groups is None:
+        st.warning("Rapport ESPN indisponible ou format non reconnu. Disponibilité des joueurs inconnue.")
+    else:
+        own_id = str(selected_team["id"])
+        own_injuries = injury_groups.get(own_id, [])
+        player_injury = find_player_injury(own_injuries, selected_player)
+        if player_injury is None:
+            st.info(f"{selected_player_name} : aucun statut individuel trouvé dans ce rapport. Cela ne confirme pas sa disponibilité.")
+        elif player_injury["status"] == "out":
+            st.error(f"{selected_player_name} : signalé absent actuellement par ESPN. Les projections seront uniquement hypothétiques, s'il joue.")
+        elif player_injury["status"] in {"doubtful","questionable","probable","unknown"}:
+            st.warning(f"{selected_player_name} : {INJURY_LABELS[player_injury['status']]}. Vérifier avant le match.")
+        else:
+            st.info(f"{selected_player_name} : disponible selon ESPN, sans garantie de participation au prochain match.")
+
+        if own_id in injury_groups and own_injuries:
+            st.write(f"**{selected_team_name} — statuts signalés**")
+            st.dataframe(injury_table(own_injuries), use_container_width=True, hide_index=True)
+        else:
+            st.caption(f"{selected_team_name} : aucun statut individuel reçu ; effectif complet non confirmé.")
+
+        if next_game and next_game.get("opponent_id"):
+            other_id = str(next_game["opponent_id"])
+            other_injuries = injury_groups.get(other_id, [])
+            st.write(f"**{opponent_name} — statuts signalés**")
+            if other_injuries:
+                st.dataframe(injury_table(other_injuries), use_container_width=True, hide_index=True)
+            else:
+                st.caption("Aucun statut individuel reçu pour l'adversaire ; effectif complet non confirmé.")
+        teammate_options = [
+            row for row in own_injuries if row["status"]=="out" and row["player_id"]
+            and row["player_id"] != str(selected_player["id"])
+        ]
+        if teammate_options:
+            st.info(f"{len(teammate_options)} coéquipier(s) identifié(s) comme absent(s) actuellement. Leurs minutes ne sont pas redistribuées automatiquement.")
+    st.caption(
+        "Source ESPN · Requête : " + injury_checked_at.strftime("%d/%m/%Y %H:%M UTC") +
+        ". Cache de 10 minutes ; ce rapport actuel n'est pas une composition confirmée du prochain match."
+    )
+    st.markdown("[Consulter le rapport officiel NBA](https://www.nba.com/players/injury-report)")
+
     player_stats = get_player_gamelog(
         selected_player["id"], include_opponent_details=True
     )
@@ -1318,6 +1577,50 @@ elif page == "Prédictions NBA":
                 "peut néanmoins être utilisé séparément."
             )
 
+    st.subheader("⏱️ Impact potentiel des absences sur les minutes")
+    recent_minutes = player_stats["MIN"].dropna()
+    recent_minutes = recent_minutes[recent_minutes > 0].head(10)
+    if len(recent_minutes):
+        st.metric("Minutes habituelles (jusqu'à 10 matchs)", f"{recent_minutes.mean():.1f}")
+    scenario = None
+    chosen_teammate = None
+    if teammate_options and next_game:
+        if st.checkbox(
+            "Étudier un scénario avec un coéquipier absent",
+            key="injury_minutes_enabled",
+            help="Analyse jusqu'à 12 boxscores ESPN. Peut nécessiter quelques secondes."
+        ):
+            options = {row["player_id"]: row for row in teammate_options}
+            chosen_id = st.selectbox("Coéquipier signalé absent", list(options),
+                format_func=lambda key:options[key]["name"], key="injury_teammate")
+            chosen_teammate = options[chosen_id]
+            event_ids = get_recent_played_event_ids(player_stats)
+            if event_ids:
+                with st.spinner("Analyse des boxscores récents..."):
+                    boxscores = get_recent_boxscores(selected_team["id"], event_ids)
+                scenario = teammate_minutes_signal(boxscores, selected_player["id"], chosen_id)
+                with_col, without_col = st.columns(2)
+                with_col.metric(
+                    f"Minutes avec {chosen_teammate['name']}",
+                    f"{scenario['with_mean']:.1f}" if scenario["with_mean"] is not None else "N/D"
+                )
+                with_col.caption(f"{scenario['with_n']} matchs renseignés")
+                without_col.metric(
+                    f"Minutes sans {chosen_teammate['name']}",
+                    f"{scenario['without_mean']:.1f}" if scenario["without_mean"] is not None else "N/D"
+                )
+                without_col.caption(f"{scenario['without_n']} matchs renseignés")
+                if scenario["factor"] is None:
+                    st.info("Au moins 3 matchs avec et 3 sans le coéquipier sont nécessaires pour estimer un scénario.")
+                else:
+                    st.info(f"Scénario si le joueur joue et que {chosen_teammate['name']} reste absent : {(scenario['factor']-1)*100:+.1f} % sur les projections conditionnelles.")
+                st.caption("Matchs où les deux statuts sont explicitement renseignés. Comparaison descriptive, pas un effet causal ni une estimation certaine des minutes futures.")
+            else:
+                st.info("Aucun identifiant de match exploitable pour comparer les minutes.")
+    else:
+        st.caption("Pas de scénario supplémentaire : aucun coéquipier déclaré absent et identifié pour un prochain match connu.")
+    scenario_factor = scenario["factor"] if scenario and scenario["factor"] is not None else None
+
     prediction_rows = []
     for stat in prediction_stats:
         base_estimate, stability, coefficient = estimate_next_game(player_stats, stat)
@@ -1343,9 +1646,21 @@ elif page == "Prédictions NBA":
             "Impact confrontations": h2h_note,
             "Impact domicile / extérieur": venue_note
         })
+        if scenario_factor is not None:
+            prediction_rows[-1]["Scénario si coéquipier absent"] = round(final_estimate*scenario_factor,1)
 
     if prediction_rows:
-        st.subheader(f"📈 Projections de {selected_player_name}")
+        st.subheader(f"📈 Projections de {selected_player_name} (si le joueur participe)")
+        st.caption("Ces estimations supposent que le joueur participe. Elles ne prédisent ni sa disponibilité ni son temps de jeu confirmé.")
+        if player_injury and player_injury["status"] == "out":
+            st.warning("Joueur actuellement signalé absent. Ne pas interpréter les chiffres ci-dessous comme une prestation attendue au prochain match.")
+        if scenario_factor is not None:
+            st.caption(
+                "Le scénario d'absence est présenté séparément, sans modifier la projection principale. "
+                "Il applique 25 % de l'écart relatif de la moyenne des minutes sans le coéquipier "
+                "par rapport à la moyenne globale observée, limité à ±5 %. "
+                "Il suppose un rendement statistique proportionnel aux minutes, non validé."
+            )
         columns = st.columns(4)
         by_stat = {row["Statistique"]: row for row in prediction_rows}
         for column, stat in zip(columns, prediction_stats):
